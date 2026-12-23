@@ -269,6 +269,59 @@ class TrapTest extends AnyFunSuite {
       }
     }
 
+    test(s"$core, a handler that silences the timer and returns is not called again") {
+      // The store that silences it waits behind up to 14 others for the bus. MRET must wait too, or
+      // the interrupt is still there when interrupts are on again.
+      val asm    = new Assembler
+      val delays = 0 to 14
+      import asm._
+      j("main")
+      label("handler")
+      addi(s2, s2, 1)
+      jalr(zero, s4, 0)
+      for (delay <- delays) {
+        label(s"stores$delay")
+        for (i <- 0 until delay) sw(s2, 4 * i, s5)
+        sw(s3, 12, s0)
+        mret()
+      }
+
+      label("main")
+      la(t0, "handler")
+      csrw(Csr.MTVEC, t0)
+      li(s0, MemoryMap.TIMER)
+      li(s1, MemoryMap.GPIO)
+      li(s2, 0) // counts calls
+      li(s3, -1)
+      li(s5, 0x2000)
+      sw(s3, 12, s0) // the high half: far away
+      li(t0, 1 << 7)
+      csrw(Csr.MIE, t0)
+      for (delay <- delays) {
+        la(s4, s"stores$delay")
+        lw(t1, 0, s0)
+        addi(t1, t1, 60)
+        sw(t1, 8, s0)
+        sw(zero, 12, s0)
+        csrrsi(zero, Csr.MSTATUS, 1 << 3)
+        li(t0, 100)
+        label(s"wait$delay")
+        addi(t0, t0, -1)
+        bnez(t0, s"wait$delay")
+        csrrci(zero, Csr.MSTATUS, 1 << 3)
+      }
+      sw(s2, 0, s1)
+      label("halt")
+      j("halt")
+
+      core.run("silenced_timer", assemble(), maxCycles = 40000) { soc =>
+        var calls = Vector[Long]()
+        soc.onGpioWrite(value => calls :+= value)
+        soc.waitUntil(calls.nonEmpty)
+        assert(calls == Vector(delays.size.toLong), "calls of the handler")
+      }
+    }
+
     test(s"$core, writing one half of the instruction counter leaves the other half alone") {
       val asm = new Assembler
       import asm._
