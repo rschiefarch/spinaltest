@@ -25,7 +25,7 @@ case class SocConfig(
     predictorEntries: Int = 32, // 0 builds the CPU without a branch predictor
     returnStackDepth: Int = 8,  // 0 builds the predictor without a return stack
     program: Seq[BigInt] = Nil,
-    pipeline: Pipeline = FiveStage
+    pipeline: Pipeline = DualIssue
 )
 
 /** The complete chip: CPU, RAM, UART, GPIO and timer. */

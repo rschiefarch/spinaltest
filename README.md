@@ -8,7 +8,7 @@ no RISC-V compiler is needed.
 ```
               +--------------------- Soc ----------------------+
               |  +------ Cpu ------+                           |
-              |  | F > D > E > M > W                           |
+              |  | 8 stages, 2 lanes                           |
               |  +--|-----------|--+                           |
               |   iBus        dBus                             |
               |     |           |                              |
@@ -55,7 +55,8 @@ warnings during simulation; they are harmless.
 | 12 | `cpu/DualRegisterFile.scala` | Two writes per cycle from memories that allow only one |
 | 13 | `cpu/DualIssueCpu.scala` | Superscalar: pairing instructions, two lanes, precise traps inside a pair |
 
-Choose the processor with `pipeline = FiveStage` (the default), `SevenStage` or `DualIssue` in `SocConfig`.
+The chip is built with the dual-issue processor. For another, set `pipeline = SevenStage` or `FiveStage` in
+`SocConfig`. To learn from, start with the five-stage one, as in the table above.
 
 Then read the tests in `hw/test/riscv`. `LockstepTest` is the interesting one: it runs random
 programs on the CPU and on a software model, and compares every instruction. `TrapLockstepTest` does the

@@ -10,7 +10,8 @@
   starting guesses, not tuned. On an ECP5 it costs about 700 LUTs and no clock speed, for a 29% gain in IPC.
 - 2026-12-23: Clock speed is measured on a Lattice ECP5-25F, because free tools support it. No board has
   been chosen, so pins are placed freely.
-- 2026-12-23: The five-stage core stays the default, because it is the one to learn from first.
+- 2026-12-23: The dual-issue core is the default, by the owner's choice. The five-stage core is still the
+  one to read first.
 - 2026-12-23: In the seven-stage core a write to any CSR restarts the instructions behind it. That is simple
   and safe, costs four cycles, and such writes are rare.
 - 2026-12-23: The dual-issue core issues in order and has eight stages. With seven, choosing a pair held the
