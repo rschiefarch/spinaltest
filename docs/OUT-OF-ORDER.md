@@ -69,6 +69,7 @@ The bus command may change or be withdrawn while `ready` is low.
 | Block | File | Job |
 |---|---|---|
 | `WideFetchUnit` | `WideFetchUnit.scala` | 4 aligned words per cycle, branch tables, return stack, queue |
+| `HistoryTables` | `BranchHistory.scala` | which way a branch goes, judged by the route the program took to it |
 | `Renamer` | `Renamer.scala` | register map, free list, checkpoints, committed map |
 | `ReadyTable` | `ReadyTable.scala` | which physical registers have, or are about to have, their value |
 | `PhysicalRegisterFile` | `PhysicalRegisterFile.scala` | values; reads see same-cycle writes |
@@ -83,11 +84,26 @@ The bus command may change or be withdrawn while `ready` is low.
     iBus     master InstructionBus(4)
     recover  in Recover                      take pc and the return stack repair from it
     outcome  slave Flow(BranchOutcome)       teaches the branch tables; may come out of order
+    outcomeHistory in HistoryOutcome         more about the same branch, for the history tables
     heads    Vec(4, master Flow(Fetched))    the oldest four in the queue; contiguous
     popCount in UInt(3 bits)
 
 One branch table per slot. The first predicted-taken slot in a block ends it. The return stack pointer moves with
 each predicted call or return; every instruction carries the pointer from before it, and `recover` puts it back.
+
+**Return stack repair.** The pointer alone is not enough: a wrong path that returns and then calls overwrites the
+newest entry. So every instruction also carries that entry, and `recover` writes it back (`writesStack`,
+`stackTop`). Entries below it are not restored, and a flush by Commit restores only the pointer.
+
+**Branch history.** The history is 24 bits, mixed from the addresses of the last 12 jumps that were taken. It follows the
+guesses, like the return stack's pointer: every instruction carries the history from before it, and
+`recover` brings the right one. (After a flush by Commit it starts at 0.) Each slot has two
+tables, looked up with the address mixed with the last 3 jumps, and with all 12. The branch table still says that there
+is a branch and where it goes; the history tables only say whether it jumps this time.
+Everything here is a hint. A mistake in it costs time, never a wrong result.
+
+**Saved per checkpoint.** Only a wrong guess needs the old stack entry and history, so after Dispatch they are in a small
+memory with one line per checkpoint, not in every issue queue entry.
 
 ### Renamer(config)
 
