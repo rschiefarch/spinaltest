@@ -1,0 +1,175 @@
+package riscv
+
+import riscv.soc._
+import spinal.core._
+import spinal.core.sim._
+
+import scala.collection.mutable
+import scala.util.Random
+
+/** The chip, with the two interrupt lines brought out so that the test bench drives them. */
+class TrapSoc(config: SocConfig) extends Soc(config) {
+  val irqTimer    = in Bool ()
+  val irqExternal = in Bool ()
+  cpu.io.timerInterrupt.allowOverride
+  cpu.io.externalInterrupt.allowOverride
+  cpu.io.timerInterrupt    := irqTimer
+  cpu.io.externalInterrupt := irqExternal
+
+  // The bench can also make every data-bus access wait, loads included.
+  val busHold = in Bool ()
+  decoder.io.master.cmd.valid.allowOverride
+  cpu.io.dBus.cmd.ready.allowOverride
+  decoder.io.master.cmd.valid := cpu.io.dBus.cmd.valid && !busHold
+  cpu.io.dBus.cmd.ready       := decoder.io.master.cmd.ready && !busHold
+
+  cpu.io.trace.simPublic()
+  cpu.io.dBus.simPublic()
+  ram.banks.foreach(_.simPublic())
+
+  def loadWord(index: Int, value: BigInt): Unit =
+    ram.banks(index % cpu.fetchWords).setBigInt(index / cpu.fetchWords, value)
+}
+
+class TrapBench(val name: String, pipeline: Pipeline) {
+  override def toString: String = name
+
+  val ramBytes = 16 * 1024
+  private val config = SocConfig(clocksPerBit = 8, ramBytes = ramBytes, pipeline = pipeline)
+
+  lazy val compiled: SimCompiled[TrapSoc] = {
+    SimConfig.withConfig(HardwareConfig.spinal)
+      .workspacePath(sys.props.getOrElse("sim.workspace", "simWorkspace"))
+      .workspaceName("Trap_" + name.replaceAll("\\W+", "_"))
+      .compile(new TrapSoc(config))
+  }
+
+  /** How many instructions may still finish once an enabled interrupt is waiting: those that
+    * were already past the point where the pipeline looks.
+    */
+  private val MAX_LATE = 8
+
+  case class Stats(retired: Int, pairs: Int, interrupts: Int, traps: Map[String, Int])
+
+  /** Runs `program` on the chip and on the model, comparing every finished instruction and
+    * every data-bus access. With `interrupts`, both lines are raised at random moments.
+    */
+  def lockstep(runName: String, program: Seq[BigInt], seed: Int, interrupts: Boolean, holds: Boolean = false, maxCycles: Int = 400000): Stats = {
+    var stats: Stats = null
+    compiled.doSim(runName, seed) { dut =>
+      SimTimeout(maxCycles * 10L)
+      for (i <- 0 until ramBytes / 4) dut.loadWord(i, program.lift(i).getOrElse(BigInt(0)))
+      dut.io.uartRx #= true
+      dut.io.gpioIn #= 0
+      dut.irqTimer #= false
+      dut.irqExternal #= false
+      dut.busHold #= false
+      dut.clockDomain.forkStimulus(period = 10)
+      dut.clockDomain.waitSampling()
+
+      val model      = new TrapModel(program, ramBytes)
+      val random     = new Random(seed * 7919 + 1)
+      val busSeen    = mutable.Queue[Access]()
+      var retired    = 0
+      var pairs      = 0
+      var taken      = 0
+      var cycle      = 0
+      var timerHigh  = false
+      var extHigh    = false
+      var late       = 0 // instructions finished since an enabled interrupt began to wait
+      var countdown  = 200 + random.nextInt(100)
+      var failure: Option[String] = None
+      val history    = mutable.Queue[String]()
+      def fail(message: String): Unit = if (failure.isEmpty) failure = Some(message)
+
+      dut.clockDomain.onSamplings {
+        cycle += 1
+        val cmd = dut.cpu.io.dBus.cmd
+        if (cmd.valid.toBoolean && cmd.ready.toBoolean) {
+          val write = cmd.write.toBoolean
+          val mask  = cmd.mask.toInt
+          val data  = cmd.data.toLong
+          val kept  = (0 until 4).filter(b => (mask & (1 << b)) != 0).map(b => data & (0xffL << (8 * b))).sum
+          busSeen += (if (write) Access(cmd.address.toLong, write = true, mask, kept) else Access(cmd.address.toLong, write = false, 0, 0))
+        }
+
+        val finished = dut.cpu.io.trace.filter(_.valid.toBoolean)
+        if (finished.size == 2) pairs += 1
+        for (trace <- finished if failure.isEmpty) {
+          val write  = if (trace.writesRd.toBoolean) Some((trace.rd.toInt, trace.value.toLong)) else None
+          val actual = Retired(trace.pc.toLong, write)
+          if (actual.pc == TrapProgram.HANDLER && write.exists(_._2 >= 0x80000000L) && model.pc != TrapProgram.HANDLER) {
+            val code = (write.get._2 & 15).toInt
+            if (!timerHigh && !extHigh) fail(s"cycle $cycle: interrupt $code taken, but no line is high")
+            val expected = if (extHigh && model.meie) 11 else 7
+            if (!model.interruptEnabled(expected))
+              fail(f"cycle $cycle: interrupt taken before pc=${model.pc}%08x while it is disabled " +
+                s"(mstatus.MIE=${model.mie} mie.MTIE=${model.mtie} mie.MEIE=${model.meie} timer=$timerHigh external=$extHigh)")
+            model.interrupt(expected)
+            taken += 1
+            late = 0
+            dut.irqTimer #= false
+            dut.irqExternal #= false
+            timerHigh = false
+            extHigh = false
+            countdown = if (random.nextInt(4) == 0) 1 + random.nextInt(4) else 1 + random.nextInt(150)
+          }
+          if (failure.isEmpty) {
+            val expected = model.step()
+            history += f"cycle $cycle%6d  $actual"
+            if (history.size > 12) history.dequeue()
+            if (actual != expected)
+              fail(s"cycle $cycle, instruction $retired: the CPU did [$actual], expected [$expected]" +
+                model.lastTrapped.map { case (pc, cause) => f" (model's last trap: pc=$pc%08x cause=$cause)" }.getOrElse(""))
+            retired += 1
+            val waiting = (timerHigh && model.interruptEnabled(7)) || (extHigh && model.interruptEnabled(11))
+            late = if (waiting) late + 1 else 0
+            if (late > MAX_LATE) fail(s"cycle $cycle: an enabled interrupt is still waiting after $late instructions")
+          }
+          while (failure.isEmpty && model.accesses.nonEmpty) {
+            val expected = model.accesses.dequeue()
+            if (busSeen.isEmpty) fail(s"cycle $cycle: the CPU never did [$expected] (instruction at ${actual.pc.toHexString})")
+            else {
+              val seen = busSeen.dequeue()
+              if (seen != expected) fail(s"cycle $cycle: on the data bus the CPU did [$seen], expected [$expected]")
+            }
+          }
+        }
+
+        if (holds) dut.busHold #= random.nextInt(3) == 0 || (cycle / 64) % 5 == 4 && random.nextInt(8) != 0
+
+        if (interrupts && !timerHigh && !extHigh) {
+          countdown -= 1
+          if (countdown <= 0) {
+            random.nextInt(3) match {
+              case 0 => timerHigh = true
+              case 1 => extHigh = true
+              case 2 => timerHigh = true; extHigh = true
+            }
+            dut.irqTimer #= timerHigh
+            dut.irqExternal #= extHigh
+          }
+        }
+      }
+
+      dut.clockDomain.waitSamplingWhere(failure.nonEmpty || dut.io.gpioOut.toLong == TrapProgram.DONE)
+      if (failure.isEmpty) {
+        dut.clockDomain.waitSampling(12)
+        if (failure.isEmpty && busSeen.nonEmpty) fail(s"the CPU did extra data-bus accesses: ${busSeen.take(4).mkString("; ")}")
+      }
+      failure.foreach { message =>
+        throw new AssertionError(s"$name, $runName: $message\n  last instructions finished:\n    " + history.mkString("\n    "))
+      }
+      stats = Stats(retired, pairs, taken, model.trapCounts.toMap)
+    }
+    stats
+  }
+}
+
+object TrapBench {
+  val cores = Seq(
+    new TrapBench("5-stage", FiveStage),
+    new TrapBench("7-stage", SevenStage),
+    new TrapBench("dual-issue", DualIssue)
+  )
+}

@@ -143,10 +143,11 @@ class CsrFile extends Component {
         causeCode      := data(3 downto 0).asUInt
       }
       is(Csr.MTVAL) { mtval := data }
-      is(Csr.MCYCLE) { mcycle(31 downto 0) := data.asUInt }
-      is(Csr.MCYCLEH) { mcycle(63 downto 32) := data.asUInt }
-      is(Csr.MINSTRET) { minstret(31 downto 0) := data.asUInt }
-      is(Csr.MINSTRETH) { minstret(63 downto 32) := data.asUInt }
+      // Writing one half replaces the count of this cycle, so no carry may reach the other half.
+      is(Csr.MCYCLE) { mcycle := mcycle(63 downto 32) @@ data.asUInt }
+      is(Csr.MCYCLEH) { mcycle := data.asUInt @@ mcycle(31 downto 0) }
+      is(Csr.MINSTRET) { minstret := minstret(63 downto 32) @@ data.asUInt }
+      is(Csr.MINSTRETH) { minstret := data.asUInt @@ minstret(31 downto 0) }
     }
   }
 
