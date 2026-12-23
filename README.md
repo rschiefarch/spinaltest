@@ -88,15 +88,22 @@ not tried on a board. Speed is work per cycle times clock, averaged over the ben
 The FPGA has 24,288 LUTs. Each version also uses 16 block RAMs and 4 multipliers. Placement is partly
 random: single runs of one version differ by up to 10%, so treat small differences with care.
 
-Instructions per cycle (IPC), from `BenchmarkTest`. The ideal is 1.00, or 2.00 for dual-issue.
+Instructions per cycle (IPC), from `BenchmarkTest`. The ideal is 1.00, 2.00 for dual-issue and 4.00 for
+out-of-order.
 
-| Benchmark | 5-stage, no predictor | 5-stage | 7-stage | Dual-issue |
-|---|---|---|---|---|
-| Sum of 1000 words | 0.57 | 0.80 | 0.67 | 1.00 |
-| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 | 0.93 |
-| CRC-32, bit by bit | 0.66 | 0.82 | 0.69 | 0.79 |
-| 10x10 matrix multiply | 0.60 | 0.70 | 0.63 | 0.77 |
-| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 | 0.94 |
+| Benchmark | 5-stage, no predictor | 5-stage | 7-stage | Dual-issue | Out-of-order |
+|---|---|---|---|---|---|
+| Sum of 1000 words | 0.57 | 0.80 | 0.67 | 1.00 | 3.99 |
+| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 | 0.93 | 1.68 |
+| CRC-32, bit by bit | 0.66 | 0.82 | 0.69 | 0.79 | 0.79 |
+| 10x10 matrix multiply | 0.60 | 0.70 | 0.63 | 0.77 | 2.33 |
+| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 | 0.94 | 1.86 |
+| Four independent hashes | 0.90 | 1.00 | 1.00 | 1.99 | 3.56 |
+| Divisions with other work | 0.44 | 0.45 | 0.45 | 0.51 | 0.82 |
+| Unrolled copy and sum | 0.88 | 1.00 | 0.99 | 1.35 | 1.90 |
+| Recursive quicksort, 128 words | 0.61 | 0.77 | 0.61 | 0.71 | 0.79 |
+| Collatz steps up to 40 | 0.71 | 0.90 | 0.83 | 1.03 | 1.12 |
+| A small interpreter | 0.63 | 0.76 | 0.56 | 0.53 | 1.58 |
 
 **Deeper.** The seven-stage core does less per cycle: a wrong branch guess costs four cycles instead of two,
 and an instruction that needs a load straight away waits two cycles instead of one. Its clock more than makes
@@ -108,6 +115,11 @@ it is only about 4% faster, which is within the noise, for 62% more LUTs. That i
 superscalar processors: checking and forwarding between two lanes is expensive, and real programs rarely offer
 two independent instructions every cycle. These benchmarks are not arranged for it either: a compiler
 that knew this core would move instructions apart so that more of them pair.
+
+**Out of order.** Over the first five benchmarks this core does 3.00 times the work per cycle of the simplest one, and more than
+twice that of the dual-issue one. It gains most where there is work that does not depend on the rest, even if it is far
+away. It gains nothing on CRC-32: every bit depends on the one before, and a quarter of the branches are guessed wrong,
+because they depend on random data. Its branch history predictor makes the interpreter 3.5 times as fast.
 
 Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes a few minutes):
 
@@ -130,7 +142,7 @@ Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes a few minu
 3. **Improve the predictor.** The seven-stage core updates its return stack as soon as it predicts a
    call; the five-stage one waits for Execute. Move the better version over.
 4. **Pair more.** Reorder the instructions in `Benchmarks.scala` so that neighbours do not depend on each
-   other, and watch the dual-issue IPC in `BenchmarkTest`.
+   other, and watch the dual-issue IPC in `BenchmarkTest`. Then see that the out-of-order core hardly cares.
 5. **Write a program** in `Programs.scala` and run it from a new test.
 
 ## Limits
