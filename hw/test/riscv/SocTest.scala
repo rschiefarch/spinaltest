@@ -281,6 +281,7 @@ class TrapTest extends AnyFunSuite {
       jalr(zero, s4, 0)
       for (delay <- delays) {
         label(s"stores$delay")
+        divu(t2, s3, s2) // so that an out-of-order core finishes all these stores at once
         for (i <- 0 until delay) sw(s2, 4 * i, s5)
         sw(s3, 12, s0)
         mret()
