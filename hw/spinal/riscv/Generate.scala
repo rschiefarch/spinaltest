@@ -35,7 +35,8 @@ object GenerateTimingVariants extends App {
     "no-predictor" -> HardwareConfig.soc.copy(predictorEntries = 0, returnStackDepth = 0),
     "table"        -> HardwareConfig.soc.copy(returnStackDepth = 0),
     "table-stack"  -> HardwareConfig.soc,
-    "seven-stage"  -> HardwareConfig.soc.copy(pipeline = SevenStage)
+    "seven-stage"  -> HardwareConfig.soc.copy(pipeline = SevenStage),
+    "dual-issue"   -> HardwareConfig.soc.copy(pipeline = DualIssue)
   )
   for ((name, config) <- variants) {
     val folder = new java.io.File(s"build/timing/$name")

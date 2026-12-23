@@ -17,6 +17,7 @@ object MemoryMap {
 sealed trait Pipeline
 case object FiveStage  extends Pipeline // the easiest to follow
 case object SevenStage extends Pipeline // a faster clock
+case object DualIssue  extends Pipeline // eight stages, up to two instructions per cycle
 
 case class SocConfig(
     clocksPerBit: Int = 104, // 12 MHz / 115200 baud
@@ -39,6 +40,7 @@ class Soc(config: SocConfig) extends Component {
   val cpu: Core = config.pipeline match {
     case FiveStage  => new Cpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
     case SevenStage => new SevenStageCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
+    case DualIssue  => new DualIssueCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
   }
   val ram   = new OnChipRam(config.ramBytes, config.program, cpu.fetchWords)
   val uart  = new Uart(config.clocksPerBit)

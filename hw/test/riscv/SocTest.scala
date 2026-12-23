@@ -71,38 +71,49 @@ class LockstepTest extends AnyFunSuite {
 /** Traps, checked one cause at a time. */
 class TrapTest extends AnyFunSuite {
   for (core <- SocBench.cores) {
-    /** Runs `faulting`, and checks what the trap handler sees in the CSRs. */
+    /** Runs `faulting`, and checks what the trap handler sees in the CSRs.
+      *
+      * It is repeated with zero to three independent instructions just before the fault,
+      * so that in a dual-issue core the fault happens in either half of a pair.
+      */
     def expectTrap(name: String, cause: Int, value: Option[Long])(faulting: Assembler => Unit): Unit =
       test(s"$core, trap: $name") {
-        val asm = new Assembler
-        import asm._
-        la(t0, "handler")
-        csrw(Csr.MTVEC, t0)
-        li(s1, MemoryMap.GPIO)
-        li(s2, 0) // counts instructions that must not run
-        li(s3, 0x101)
-        faulting(asm)
-        addi(s2, s2, 1) // younger than the fault: must be discarded
-        addi(s2, s2, 1)
-        label("halt")
-        j("halt")
-        label("handler")
-        for (csr <- Seq(Csr.MCAUSE, Csr.MEPC, Csr.MTVAL)) {
-          csrr(t1, csr)
+        for (olderCount <- 0 to 3) {
+          val asm = new Assembler
+          import asm._
+          val older = Seq(t3, t4, t5)
+          la(t0, "handler")
+          csrw(Csr.MTVEC, t0)
+          li(s1, MemoryMap.GPIO)
+          li(s2, 0) // counts instructions that must not run
+          li(s3, 0x101)
+          older.foreach(li(_, 0))
+          for (_ <- 0 until 8) nop() // let the queue fill up, so that pairs can form
+          older.take(olderCount).foreach(li(_, 1)) // these must still finish
+          faulting(asm)
+          addi(s2, s2, 1) // younger than the fault: must be discarded
+          addi(s2, s2, 1)
+          label("halt")
+          j("halt")
+          label("handler")
+          for (csr <- Seq(Csr.MCAUSE, Csr.MEPC, Csr.MTVAL)) {
+            csrr(t1, csr)
+            sw(t1, 0, s1)
+          }
+          sw(s2, 0, s1)
+          add(t1, t3, t4)
+          add(t1, t1, t5)
           sw(t1, 0, s1)
-        }
-        sw(s2, 0, s1)
-        li(t1, 0x600d)
-        sw(t1, 0, s1)
-        j("halt")
-        val program = assemble()
+          j("halt")
+          val program = assemble()
 
-        core.run(s"trap_${name.replace(' ', '_')}", program, maxCycles = 2000) { soc =>
-          var seen = Vector[Long]()
-          soc.onGpioWrite(value => seen :+= value)
-          soc.waitUntil(soc.gpio == 0x600d)
-          val faultPc = addressOf("fault").toLong
-          assert(seen.take(4) == Vector(cause.toLong, faultPc, value.getOrElse(faultPc), 0L))
+          core.run(s"trap_${name.replace(' ', '_')}_$olderCount", program, maxCycles = 2000) { soc =>
+            var seen = Vector[Long]()
+            soc.onGpioWrite(value => seen :+= value)
+            soc.waitUntil(seen.size == 5)
+            val faultPc = addressOf("fault").toLong
+            assert(seen == Vector(cause.toLong, faultPc, value.getOrElse(faultPc), 0L, olderCount.toLong))
+          }
         }
       }
 

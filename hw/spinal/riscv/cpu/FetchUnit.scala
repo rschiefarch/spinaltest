@@ -5,9 +5,10 @@ import spinal.lib._
 
 /** An instruction on its way to Decode, with the address Fetch went to after it. */
 case class FetchedInstruction() extends Bundle {
-  val pc          = UInt(32 bits)
-  val instruction = Bits(32 bits)
-  val guessedNext = UInt(32 bits)
+  val pc           = UInt(32 bits)
+  val instruction  = Bits(32 bits)
+  val guessedNext  = UInt(32 bits)
+  val guessedTaken = Bool() // guessedNext is not simply the next instruction
 }
 
 /** A queue that can take in two instructions and give out two in the same cycle.
@@ -98,6 +99,7 @@ class FetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth: In
     val slotValid   = Vec.fill(2)(Reg(Bool()))
     val slotPcs     = Vec.fill(2)(Reg(UInt(32 bits)))
     val guessedNext = Vec.fill(2)(Reg(UInt(32 bits)))
+    val guessTaken  = Vec.fill(2)(Reg(Bool()))
   }
 
   // Each slot has its own table, so that both can be looked up in the same cycle.
@@ -162,6 +164,9 @@ class FetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth: In
     fetch2.guessedNext(0) := prediction.takes0 ? prediction.target | fetch1.slotPcs(1)
     fetch2.guessedNext(1) := prediction.takes1 ? prediction.target | fetch1.afterBlock
 
+    fetch2.guessTaken(0)  := prediction.takes0
+    fetch2.guessTaken(1)  := prediction.takes1
+
     // A call that was not predicted did not push its return address, so do it now.
     val latePush  = io.redirect.valid && io.outcome.valid && io.outcome.isCall
     val predicted = fire && !io.redirect.valid && prediction.taken
@@ -172,10 +177,14 @@ class FetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth: In
       predicted && prediction.isReturn
     )
     returnStack.speculative := io.redirect.valid ? returnStack.confirmedNext | pointer
+    // Written one cycle later, because deciding all this takes long enough. Only a function
+    // whose very first instruction is a return would notice.
     returnStack.addresses.write(
-      address = io.redirect.valid ? returnStack.confirmedNext | pointer,
-      data = io.redirect.valid ? io.outcome.following | (prediction.takes0 ? fetch1.slotPcs(1) | fetch1.afterBlock),
-      enable = latePush || earlyPush
+      address = RegNext(io.redirect.valid ? returnStack.confirmedNext | pointer),
+      data = RegNext(
+        io.redirect.valid ? io.outcome.following | (prediction.takes0 ? fetch1.slotPcs(1) | fetch1.afterBlock)
+      ),
+      enable = RegNext(latePush || earlyPush, init = False)
     )
   }
 
@@ -184,9 +193,10 @@ class FetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth: In
   // Fetch 2: close the gap if slot 0 is unwanted, so the first one pushed is always valid.
   val arrived = Vec.fill(2)(FetchedInstruction())
   for (slot <- 0 until 2) {
-    arrived(slot).pc          := fetch2.slotPcs(slot)
-    arrived(slot).instruction := io.iBus.instruction(32 * slot, 32 bits)
-    arrived(slot).guessedNext := fetch2.guessedNext(slot)
+    arrived(slot).pc           := fetch2.slotPcs(slot)
+    arrived(slot).instruction  := io.iBus.instruction(32 * slot, 32 bits)
+    arrived(slot).guessedNext  := fetch2.guessedNext(slot)
+    arrived(slot).guessedTaken := fetch2.guessTaken(slot)
   }
   queue.io.push(0).valid   := fetch2.valid
   queue.io.push(0).payload := fetch2.slotValid(0) ? arrived(0) | arrived(1)

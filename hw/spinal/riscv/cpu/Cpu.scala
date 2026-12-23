@@ -231,7 +231,7 @@ class Cpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnStackDepth:
 
     csr.io.write.valid    := completes && control.isCsr && csrIsWrite
     csr.io.mret           := completes && control.isMret
-    csr.io.retired        := completes
+    csr.io.retired        := completes.asUInt.resized
     csr.io.trap.valid     := fire && trap
     csr.io.trap.interrupt := takeInterrupt
     csr.io.trap.code      := takeInterrupt ? csr.io.interrupt.payload | exception.payload

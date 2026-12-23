@@ -67,7 +67,7 @@ class CsrFile extends Component {
     val externalInterrupt = in Bool ()
     val interrupt         = master Flow (UInt(4 bits)) // pending and enabled, with its cause
 
-    val retired = in Bool ()
+    val retired = in UInt (2 bits) // number of instructions finished in this cycle
   }
 
   private val interruptsOn         = RegInit(False) // mstatus.MIE
@@ -84,7 +84,7 @@ class CsrFile extends Component {
   private val minstret             = RegInit(U(0, 64 bits))
 
   mcycle := mcycle + 1
-  when(io.retired) { minstret := minstret + 1 }
+  minstret := minstret + io.retired
 
   io.trapVector := mtvec
   io.returnPc   := mepc
