@@ -32,6 +32,8 @@ no RISC-V compiler is needed.
     sbt test                                   # everything; needs Verilator
     sbt "testOnly riscv.ProgramTest"           # only the sample programs
     sbt "testOnly riscv.BenchmarkTest"         # the performance table below
+    scripts/conformance.sh                     # builds the public RISC-V test suites; needs Docker
+    sbt "testOnly riscv.ConformanceTest"       # then runs them: see docs/CONFORMANCE.md
 
 Each simulation saves a waveform (`.fst`) under `simWorkspace/`; view it with GTKWave or Surfer.
 The folder grows to a few hundred MB and is safe to delete. JDK 25 prints "restricted method"

@@ -29,3 +29,5 @@
   source goes away in between, they still take it, with the right cause, so a handler must cope with finding
   nothing to do. Checking again would lengthen a slow path.
 - 2026-12-23: A write to either half of `mcycle` or `minstret` replaces that cycle's count in both halves.
+- 2026-12-24: For the public test suites, version 2 of the architectural tests is used, because later ones do not contain
+  the expected results. Tests of optional features that the chip lacks count as not applicable: see `CONFORMANCE.md`.

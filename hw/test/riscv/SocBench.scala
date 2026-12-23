@@ -33,7 +33,7 @@ object SocBench {
 }
 
 /** Compiles one version of the chip, then runs any number of programs on it. */
-class SocBench(val name: String, config: SocConfig) {
+class SocBench(val name: String, val config: SocConfig) {
   override def toString: String = name
 
   import SocBench._
