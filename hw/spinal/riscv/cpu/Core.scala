@@ -43,4 +43,9 @@ class CoreIo(fetchWords: Int, retireWidth: Int) extends Bundle {
   */
 abstract class Core(val fetchWords: Int, val retireWidth: Int) extends Component {
   val io = new CoreIo(fetchWords, retireWidth)
+
+  /** True if loads from RAM may reach the bus early, or for instructions that never finish, and
+    * stores only after their instruction has finished. The tests must know what to expect.
+    */
+  def memoryRunsAhead: Boolean = false
 }

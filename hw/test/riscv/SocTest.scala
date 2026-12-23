@@ -84,6 +84,26 @@ class TrapLockstepTest extends AnyFunSuite {
   }
 }
 
+/** Programs that keep an out-of-order core's queues full, on every core. */
+class StressLockstepTest extends AnyFunSuite {
+  for {
+    core <- TrapBench.cores ++ TrapBench.outOfOrderVariants
+    seed <- 1 to 24
+  } test(s"$core, stress program $seed matches the model") {
+    val slowBus = seed % 3 == 0
+    val stats   = core.lockstep(s"stress$seed", StressProgram(seed), seed, interrupts = seed % 2 == 0, holds = slowBus)
+    assert(stats.retired > 1500, s"too little happened: $stats")
+  }
+
+  for {
+    core    <- TrapBench.outOfOrderVariants
+    slowBus <- Seq(false, true)
+    seed    <- 101 to 115
+  } test(s"$core, random program $seed with traps matches the model${if (slowBus) ", slow bus" else ""}") {
+    core.lockstep(s"traps${seed}_$slowBus", TrapProgram(seed, length = 500, repeats = 4), seed, interrupts = true, holds = slowBus)
+  }
+}
+
 /** Traps, checked one cause at a time. */
 class TrapTest extends AnyFunSuite {
   for (core <- SocBench.cores) {
@@ -407,6 +427,7 @@ class WrongPathTest extends AnyFunSuite {
         lw(t2, 0, t1)
         la(t1, "patch")
         sw(t2, 0, t1)
+        csrw(Csr.MSCRATCH, zero) // in the cores that fetch far ahead, this makes them fetch again
         j("round")
 
         label("finish")

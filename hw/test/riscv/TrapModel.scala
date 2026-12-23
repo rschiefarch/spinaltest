@@ -31,7 +31,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int) {
 
   private def u(v: Int): Long = v & 0xffffffffL
   private def inRam(a: Int)   = a >= 0 && a < ramBytes
-  private def read(address: Int, bytes: Int): Int = {
+  private def read(address: Int, bytes: Int): Int = if (address >>> 12 == 0x10010) 0 else { // GPIO: the input pins are low
     require(inRam(address), f"model: load outside RAM at $address%08x (pc $pc%08x)")
     (0 until bytes).map(i => (ram(address + i) & 0xff) << (8 * i)).reduce(_ | _)
   }

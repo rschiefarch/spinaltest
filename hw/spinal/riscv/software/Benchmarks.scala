@@ -197,4 +197,87 @@ object Benchmarks {
   }
 
   val all: Seq[Benchmark] = Seq(sum, sort, crc, matrix, fibonacci)
+
+  // ---- Work that a wide, out-of-order core should be good at ----
+
+  /** Four calculations that have nothing to do with each other. */
+  val fourHashes: Benchmark = {
+    val rounds = 300
+    def hash(start: Int, by: Int) = (0 until rounds).foldLeft(start)((x, _) => ((x + (x << 3)) ^ by) + 1)
+    val answer = hash(1, 0x155) + hash(2, 0x2aa) + hash(3, 0x333) + hash(4, 0x0cc)
+    benchmark("four independent hashes", answer)(_ => ()) { asm =>
+      import asm._
+      val hashes = Seq(a0 -> 0x155, a1 -> 0x2aa, a2 -> 0x333, a3 -> 0x0cc)
+      val spare  = Seq(t1, t2, t3, t4)
+      for (((h, _), i) <- hashes.zipWithIndex) li(h, i + 1)
+      li(t0, rounds)
+      label("round")
+      for (((h, _), t) <- hashes.zip(spare)) slli(t, h, 3)
+      for (((h, _), t) <- hashes.zip(spare)) add(h, h, t)
+      for ((h, by) <- hashes) xori(h, h, by)
+      for ((h, _) <- hashes) addi(h, h, 1)
+      addi(t0, t0, -1)
+      bnez(t0, "round")
+      add(a0, a0, a1)
+      add(a2, a2, a3)
+      add(a0, a0, a2)
+    }(_ => ())
+  }
+
+  /** Each round has one division, and plenty that does not depend on it. */
+  val divideAlongside: Benchmark = {
+    val rounds = 60
+    var quotients, other = 0
+    for (n <- rounds to 1 by -1) {
+      quotients += 1000000 / n
+      for (_ <- 0 until 6) other = (other ^ n) + (other >>> 5) + 3
+    }
+    benchmark("divisions with other work", quotients + other)(_ => ()) { asm =>
+      import asm._
+      li(a0, 0)
+      li(a1, 0)
+      li(t1, 1000000)
+      li(t0, rounds)
+      label("round")
+      divu(t2, t1, t0)
+      add(a0, a0, t2)
+      for (_ <- 0 until 6) {
+        srli(t3, a1, 5)
+        alu(0, 4, a1, a1, t0) // XOR
+        add(a1, a1, t3)
+        addi(a1, a1, 3)
+      }
+      addi(t0, t0, -1)
+      bnez(t0, "round")
+      add(a0, a0, a1)
+    }(_ => ())
+  }
+
+  /** Copies an array while adding it up, four words per round, as a compiler would unroll it. */
+  val unrolledCopy: Benchmark = {
+    val count = 400
+    benchmark("unrolled copy and sum", randomData(count).sum)(fillWithRandom(_, count)) { asm =>
+      import asm._
+      li(a0, 0)
+      li(a1, 0)
+      li(a2, 0)
+      li(a3, 0)
+      li(t0, DATA)
+      li(t1, DATA + 4 * count) // also where the copy starts
+      li(s0, DATA + 8 * count)
+      mv(t2, t1)
+      label("next")
+      for ((t, i) <- Seq(t3, t4, t5, t6).zipWithIndex) lw(t, 4 * i, t0)
+      for ((sum, t) <- Seq(a0, a1, a2, a3).zip(Seq(t3, t4, t5, t6))) add(sum, sum, t)
+      for ((t, i) <- Seq(t3, t4, t5, t6).zipWithIndex) sw(t, 4 * i, t2)
+      addi(t0, t0, 16)
+      addi(t2, t2, 16)
+      bne(t2, s0, "next")
+      add(a0, a0, a1)
+      add(a2, a2, a3)
+      add(a0, a0, a2)
+    }(_ => ())
+  }
+
+  val parallel: Seq[Benchmark] = Seq(fourHashes, divideAlongside, unrolledCopy)
 }

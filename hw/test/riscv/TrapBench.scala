@@ -1,5 +1,6 @@
 package riscv
 
+import riscv.cpu.ooo.OooConfig
 import riscv.soc._
 import spinal.core._
 import spinal.core.sim._
@@ -29,6 +30,8 @@ class TrapSoc(config: SocConfig) extends Soc(config) {
 
   def loadWord(index: Int, value: BigInt): Unit =
     ram.banks(index % cpu.fetchWords).setBigInt(index / cpu.fetchWords, value)
+  def readWord(index: Int): Long =
+    ram.banks(index % cpu.fetchWords).getBigInt(index / cpu.fetchWords).toLong
 }
 
 class TrapBench(val name: String, pipeline: Pipeline) {
@@ -82,6 +85,16 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       val history    = mutable.Queue[String]()
       def fail(message: String): Unit = if (failure.isEmpty) failure = Some(message)
 
+      // Such a core may load from RAM early, twice or for nothing: the values it finishes with
+      // are what counts. Stores and device accesses must still be exact, but stores come later.
+      val runsAhead = dut.cpu.memoryRunsAhead
+      def isChecked(access: Access) = !runsAhead || access.write || access.address >= ramBytes
+      def checkOneAccess(): Unit = {
+        val expected = model.accesses.dequeue()
+        val seen     = busSeen.dequeue()
+        if (seen != expected) fail(s"cycle $cycle: on the data bus the CPU did [$seen], expected [$expected]")
+      }
+
       dut.clockDomain.onSamplings {
         cycle += 1
         val cmd = dut.cpu.io.dBus.cmd
@@ -90,11 +103,12 @@ class TrapBench(val name: String, pipeline: Pipeline) {
           val mask  = cmd.mask.toInt
           val data  = cmd.data.toLong
           val kept  = (0 until 4).filter(b => (mask & (1 << b)) != 0).map(b => data & (0xffL << (8 * b))).sum
-          busSeen += (if (write) Access(cmd.address.toLong, write = true, mask, kept) else Access(cmd.address.toLong, write = false, 0, 0))
+          val access = if (write) Access(cmd.address.toLong, write = true, mask, kept) else Access(cmd.address.toLong, write = false, 0, 0)
+          if (isChecked(access)) busSeen += access
         }
 
         val finished = dut.cpu.io.trace.filter(_.valid.toBoolean)
-        if (finished.size == 2) pairs += 1
+        if (finished.size >= 2) pairs += 1
         for (trace <- finished if failure.isEmpty) {
           val write  = if (trace.writesRd.toBoolean) Some((trace.rd.toInt, trace.value.toLong)) else None
           val actual = Retired(trace.pc.toLong, write)
@@ -126,14 +140,16 @@ class TrapBench(val name: String, pipeline: Pipeline) {
             late = if (waiting) late + 1 else 0
             if (late > MAX_LATE) fail(s"cycle $cycle: an enabled interrupt is still waiting after $late instructions")
           }
-          while (failure.isEmpty && model.accesses.nonEmpty) {
-            val expected = model.accesses.dequeue()
-            if (busSeen.isEmpty) fail(s"cycle $cycle: the CPU never did [$expected] (instruction at ${actual.pc.toHexString})")
-            else {
-              val seen = busSeen.dequeue()
-              if (seen != expected) fail(s"cycle $cycle: on the data bus the CPU did [$seen], expected [$expected]")
-            }
+          if (runsAhead) model.accesses.dequeueAll(!isChecked(_))
+          else while (failure.isEmpty && model.accesses.nonEmpty) {
+            if (busSeen.isEmpty) fail(s"cycle $cycle: the CPU never did [${model.accesses.head}] (instruction at ${actual.pc.toHexString})")
+            else checkOneAccess()
           }
+        }
+        if (runsAhead) {
+          while (failure.isEmpty && model.accesses.nonEmpty && busSeen.nonEmpty) checkOneAccess()
+          // Whatever is left over has not finished yet. A store may not be this early.
+          busSeen.find(_.write).foreach(store => fail(s"cycle $cycle: the CPU did [$store] before the instruction finished"))
         }
 
         if (holds) dut.busHold #= random.nextInt(3) == 0 || (cycle / 64) % 5 == 4 && random.nextInt(8) != 0
@@ -156,6 +172,12 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       if (failure.isEmpty) {
         dut.clockDomain.waitSampling(12)
         if (failure.isEmpty && busSeen.nonEmpty) fail(s"the CPU did extra data-bus accesses: ${busSeen.take(4).mkString("; ")}")
+        if (failure.isEmpty && model.accesses.nonEmpty) fail(s"the CPU never did ${model.accesses.take(4).mkString("; ")}")
+        for (word <- 0 until ramBytes / 4 if failure.isEmpty) {
+          val expected = (0 until 4).map(lane => (model.ram(4 * word + lane) & 0xffL) << (8 * lane)).sum
+          val actual   = dut.readWord(word)
+          if (actual != expected) fail(f"at the end, RAM holds $actual%08x at ${4 * word}%08x, expected $expected%08x")
+        }
       }
       failure.foreach { message =>
         throw new AssertionError(s"$name, $runName: $message\n  last instructions finished:\n    " + history.mkString("\n    "))
@@ -170,6 +192,15 @@ object TrapBench {
   val cores = Seq(
     new TrapBench("5-stage", FiveStage),
     new TrapBench("7-stage", SevenStage),
-    new TrapBench("dual-issue", DualIssue)
+    new TrapBench("dual-issue", DualIssue),
+    new TrapBench("out-of-order", OutOfOrder())
+  )
+
+  /** Small queues are full all the time, so this finds what the normal sizes hide. */
+  val outOfOrderVariants = Seq(
+    new TrapBench("out-of-order, small", OutOfOrder(OooConfig(robEntries = 16, physicalRegisters = 44, checkpoints = 2,
+      integerQueueEntries = 8, longQueueEntries = 4, memoryQueueEntries = 4, loadQueueEntries = 4, storeQueueEntries = 4,
+      fetchQueueEntries = 16, predictorEntries = 16, returnStackDepth = 4))),
+    new TrapBench("out-of-order, no load speculation", OutOfOrder(OooConfig(speculateLoads = false)))
   )
 }

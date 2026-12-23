@@ -38,7 +38,8 @@ object GenerateTimingVariants extends App {
     "table"        -> fiveStage.copy(returnStackDepth = 0),
     "table-stack"  -> fiveStage,
     "seven-stage"  -> HardwareConfig.soc.copy(pipeline = SevenStage),
-    "dual-issue"   -> HardwareConfig.soc.copy(pipeline = DualIssue)
+    "dual-issue"   -> HardwareConfig.soc.copy(pipeline = DualIssue),
+    "out-of-order" -> HardwareConfig.soc.copy(pipeline = OutOfOrder())
   )
   for ((name, config) <- variants) {
     val folder = new java.io.File(s"build/timing/$name")
