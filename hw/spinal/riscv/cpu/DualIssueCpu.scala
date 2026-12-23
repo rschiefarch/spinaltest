@@ -163,6 +163,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
     val exceptionValue    = Reg(Bits(32 bits))
 
     val interrupted     = Reg(Bool()) // applies to the group as a whole
+    val interruptCode   = Reg(UInt(4 bits)) // kept, because the interrupt may be gone by the next cycle
     val afterDataWait   = RegInit(False)
     val afterDivideWait = RegInit(False)
   }
@@ -307,7 +308,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
       }
     }
     when(memory1.interrupted) {
-      csr.io.trap.code  := csr.io.interrupt.payload
+      csr.io.trap.code  := memory1.interruptCode
       csr.io.trap.value := 0
     }
 
@@ -457,7 +458,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
         to.isLoad           := from.control.isLoad
         to.isStore          := from.control.isStore
         to.isMultiply       := from.in.isMultiply
-        to.misalignedAccess := from.in.isMemory && from.misaligned
+        to.misalignedAccess := from.in.isMemory && from.misaligned && !from.control.illegal
         to.result           := from.alu.io.result
       }
       when(younger.in.isDivide) { memory1.lanes(1).result := divider.io.rsp.payload }
@@ -490,6 +491,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
       memory1.exceptionCode  := exceptionCode
       memory1.exceptionValue := exceptionValue
       memory1.interrupted    := memory1Logic.csr.io.interrupt.valid
+      memory1.interruptCode  := memory1Logic.csr.io.interrupt.payload
 
       memory1.afterDataWait   := execute.afterDataWait && !redirected
       memory1.afterDivideWait := divideWait && !redirected

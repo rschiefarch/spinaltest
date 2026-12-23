@@ -58,7 +58,8 @@ warnings during simulation; they are harmless.
 Choose the processor with `pipeline = FiveStage` (the default), `SevenStage` or `DualIssue` in `SocConfig`.
 
 Then read the tests in `hw/test/riscv`. `LockstepTest` is the interesting one: it runs random
-programs on the CPU and on a software model, and compares every instruction.
+programs on the CPU and on a software model, and compares every instruction. `TrapLockstepTest` does the
+same with exceptions, interrupts and CSR instructions, and also compares every access to the data bus.
 
 ## Performance
 
@@ -68,11 +69,11 @@ not tried on a board. Speed is work per cycle times clock, averaged over the ben
 
 | Version | Max clock | LUTs | Flip-flops | Work per cycle | Speed |
 |---|---|---|---|---|---|
-| 5-stage, no predictor | 29.8 MHz | 4935 | 1444 | 1.00 | 1.00 |
-| 5-stage, branch table only | 30.2 MHz | 6022 | 1485 | 1.26 | 1.28 |
-| 5-stage | 33.0 MHz | 5890 | 1492 | 1.29 | 1.43 |
-| 7-stage | 69.5 MHz | 6216 | 1940 | 1.11 | 2.59 |
-| **Dual-issue** | 58.6 MHz | 10200 | 2776 | 1.41 | **2.77** |
+| 5-stage, no predictor | 31.6 MHz | 5207 | 1444 | 1.00 | 1.00 |
+| 5-stage, branch table only | 32.1 MHz | 5867 | 1485 | 1.26 | 1.28 |
+| 5-stage | 32.9 MHz | 5932 | 1492 | 1.29 | 1.34 |
+| 7-stage | 70.5 MHz | 6303 | 1942 | 1.11 | 2.48 |
+| **Dual-issue** | 57.9 MHz | 10241 | 2779 | 1.41 | **2.58** |
 
 The FPGA has 24,288 LUTs. Each version also uses 16 block RAMs and 4 multipliers. Placement is partly
 random: single runs of one version differ by up to 10%, so treat small differences with care.
@@ -92,8 +93,8 @@ and an instruction that needs a load straight away waits two cycles instead of o
 up for that. In the five-stage core the slowest path runs from RAM through Execute to the next fetch, all in
 one cycle. In the seven-stage core it is only the RAM read and picking out the bytes.
 
-**Wider.** The dual-issue core does 27% more per cycle than the seven-stage one, but its clock is 16% lower. So
-it is only about 7% faster, which is close to the noise, for 64% more LUTs. That is the usual lesson about
+**Wider.** The dual-issue core does 27% more per cycle than the seven-stage one, but its clock is 18% lower. So
+it is only about 4% faster, which is within the noise, for 62% more LUTs. That is the usual lesson about
 superscalar processors: checking and forwarding between two lanes is expensive, and real programs rarely offer
 two independent instructions every cycle. These benchmarks are not arranged for it either: a compiler
 that knew this core would move instructions apart so that more of them pair.

@@ -73,6 +73,7 @@ class SevenStageCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnS
     val following          = Reg(UInt(32 bits))
     val guessedNext        = Reg(UInt(32 bits))
     val interrupted        = Reg(Bool())
+    val interruptCode      = Reg(UInt(4 bits)) // kept, because the interrupt may be gone by the next cycle
     val exception          = Reg(Bool())
     val exceptionCode      = Reg(UInt(4 bits))
     val exceptionValue     = Reg(Bits(32 bits))
@@ -168,7 +169,7 @@ class SevenStageCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnS
     csr.io.retired        := completes.asUInt.resized
     csr.io.trap.valid     := fire && trap
     csr.io.trap.interrupt := memory1.interrupted
-    csr.io.trap.code      := memory1.interrupted ? csr.io.interrupt.payload |
+    csr.io.trap.code      := memory1.interrupted ? memory1.interruptCode |
       (memory1.exception ? memory1.exceptionCode | U(Cause.FETCH_MISALIGNED, 4 bits))
     csr.io.trap.pc        := memory1.pc
     csr.io.trap.value     := memory1.interrupted ? B(0, 32 bits) |
@@ -286,6 +287,7 @@ class SevenStageCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnS
       memory1.following      := execute.pc + 4
       memory1.guessedNext    := execute.guessedNext
       memory1.interrupted    := memory1Logic.csr.io.interrupt.valid
+      memory1.interruptCode  := memory1Logic.csr.io.interrupt.payload
       memory1.exception      := control.illegal || illegalCsr || control.isEcall || control.isEbreak ||
         ((control.isLoad || control.isStore) && misalignedData)
       memory1.exceptionCode  := exceptionCode

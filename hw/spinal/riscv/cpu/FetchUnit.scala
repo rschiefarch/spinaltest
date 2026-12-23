@@ -177,8 +177,8 @@ class FetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth: In
       predicted && prediction.isReturn
     )
     returnStack.speculative := io.redirect.valid ? returnStack.confirmedNext | pointer
-    // Written one cycle later, because deciding all this takes long enough. Only a function
-    // whose very first instruction is a return would notice.
+    // Written one cycle later, because deciding all this takes long enough. Only a return
+    // in the first block fetched after the call would notice.
     returnStack.addresses.write(
       address = RegNext(io.redirect.valid ? returnStack.confirmedNext | pointer),
       data = RegNext(

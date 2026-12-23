@@ -68,6 +68,22 @@ class LockstepTest extends AnyFunSuite {
   }
 }
 
+/** Like [[LockstepTest]], with CSR instructions, exceptions of every kind and interrupts at
+  * random moments. It also compares every access to the data bus, so that one done twice,
+  * or not at all, is noticed, and checks that interrupts do not wait long.
+  */
+class TrapLockstepTest extends AnyFunSuite {
+  for {
+    core    <- TrapBench.cores
+    slowBus <- Seq(false, true)
+    seed    <- 1 to 20
+  } test(s"$core, random program $seed with traps matches the model${if (slowBus) ", slow bus" else ""}") {
+    val stats = core.lockstep(s"traps${seed}_$slowBus", TrapProgram(seed, length = 500, repeats = 4), seed,
+      interrupts = true, holds = slowBus)
+    assert(stats.interrupts > 0 && stats.traps.size > 3, s"too little happened: $stats")
+  }
+}
+
 /** Traps, checked one cause at a time. */
 class TrapTest extends AnyFunSuite {
   for (core <- SocBench.cores) {
@@ -131,6 +147,12 @@ class TrapTest extends AnyFunSuite {
     expectTrap("misaligned store", Cause.STORE_MISALIGNED, Some(0x101)) { asm =>
       asm.label("fault"); asm.sh(s2, 0, s3)
     }
+    // These encodings do not exist, so the address (misaligned here) must not matter.
+    for ((name, encoding) <- Seq(
+        "load that does not exist"  -> (0x03L | (t1 << 7) | (3 << 12) | (s3 << 15)),
+        "store that does not exist" -> (0x23L | (3 << 12) | (s3 << 15) | (t1 << 20))
+      ))
+      expectTrap(name, Cause.ILLEGAL, Some(encoding)) { asm => asm.label("fault"); asm.word(encoding) }
     expectTrap("misaligned jump", Cause.FETCH_MISALIGNED, Some(0x102)) { asm =>
       asm.label("fault"); asm.jalr(s2, s3, 1)
     }
@@ -189,6 +211,61 @@ class TrapTest extends AnyFunSuite {
         soc.waitUntil(writes.size == 2)
         assert(writes(0) > 100, "too few interrupts to prove anything")
         assert(writes(1) == 0, s"of ${writes(0)} interrupts, ${writes(1)} came while they were off")
+      }
+    }
+
+    test(s"$core, an interrupt that goes away again keeps its own cause") {
+      // The program polls the UART with its interrupt on, so a load can take the byte, and
+      // with it the interrupt, just as that interrupt is noticed.
+      val asm = new Assembler
+      import asm._
+      la(t0, "handler")
+      csrw(Csr.MTVEC, t0)
+      li(s0, MemoryMap.UART)
+      li(s1, MemoryMap.GPIO)
+      li(t0, 1 << 11)
+      csrw(Csr.MIE, t0) // only the external interrupt
+      csrrsi(zero, Csr.MSTATUS, 1 << 3)
+      label("poll")
+      for (_ <- 0 until 12) lw(t1, 0, s0)
+      j("poll")
+      label("handler")
+      csrr(t2, Csr.MCAUSE)
+      sw(t2, 0, s1)
+      lw(t3, 0, s0)
+      mret()
+
+      core.run("vanishing_interrupt", assemble(), maxCycles = 40000) { soc =>
+        var causes = Vector[Long]()
+        soc.onGpioWrite(value => causes :+= value)
+        soc.cycles(200)
+        for (i <- 0 until 20) {
+          soc.sendUart(('A' + i).toChar.toString)
+          soc.cycles(7 + i) // a different moment each time
+        }
+        soc.cycles(200)
+        assert(causes.nonEmpty, "no interrupt was taken, so this proves nothing")
+        assert(causes.forall(_ == 0x8000000bL), s"causes seen: ${causes.distinct.map(_.toHexString)}")
+      }
+    }
+
+    test(s"$core, writing one half of the instruction counter leaves the other half alone") {
+      val asm = new Assembler
+      import asm._
+      li(s1, MemoryMap.GPIO)
+      li(t0, -1)
+      csrw(Csr.MINSTRETH, zero)
+      csrw(Csr.MINSTRET, t0) // the next instruction would carry into the high half...
+      csrw(Csr.MINSTRET, zero) // ...but it writes the counter instead
+      csrr(t1, Csr.MINSTRETH)
+      sw(t1, 0, s1)
+      label("halt")
+      j("halt")
+      core.run("minstret_halves", assemble(), maxCycles = 2000) { soc =>
+        var seen = Vector[Long]()
+        soc.onGpioWrite(value => seen :+= value)
+        soc.waitUntil(seen.nonEmpty)
+        assert(seen == Vector(0L))
       }
     }
 
