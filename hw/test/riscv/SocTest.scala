@@ -256,3 +256,98 @@ class TrapTest extends AnyFunSuite {
     }
   }
 }
+
+/** After a wrong guess, nothing from the wrong path may have an effect. */
+class WrongPathTest extends AnyFunSuite {
+  for (core <- SocBench.cores) {
+    test(s"$core, an instruction behind a taken branch cannot trap") {
+      val asm = new Assembler
+      import asm._
+      la(t0, "handler")
+      csrw(Csr.MTVEC, t0)
+      li(s2, 0) // traps taken
+      li(s3, 0x101)
+      // Each branch runs only once, so it is always guessed wrongly. The varying number of
+      // instructions before it puts it in either half of a pair.
+      val branches = Seq[String => Unit](beq(zero, zero, _), jal(zero, _))
+      val faults   = Seq[() => Unit](() => lw(t1, 0, s3), () => sh(t1, 0, s3))
+      for (((before, branch), (fault, f)) <- (0 to 3).flatMap(n => branches.zipWithIndex.map(n -> _)).flatMap(b =>
+          faults.zipWithIndex.map(b -> _)
+        )) {
+        val after = s"after_${before}_${branch._2}_$f"
+        for (_ <- 0 until before) nop()
+        branch._1(after)
+        fault()
+        label(after)
+      }
+      li(t0, MemoryMap.GPIO)
+      sw(s2, 0, t0)
+      label("halt")
+      j("halt")
+
+      label("handler") // counts, and skips the instruction that trapped
+      addi(s2, s2, 1)
+      csrr(t2, Csr.MEPC)
+      addi(t2, t2, 4)
+      csrw(Csr.MEPC, t2)
+      mret()
+
+      core.run("wrong_path_trap", assemble(), maxCycles = 5000) { soc =>
+        var seen = Vector[Long]()
+        soc.onGpioWrite(value => seen :+= value)
+        soc.waitUntil(seen.nonEmpty)
+        assert(seen == Vector(0L), "traps came from instructions that should not have run")
+      }
+    }
+
+    test(s"$core, a guess left over from replaced code does no harm") {
+      // A branch is trained as taken, and then the program replaces it by an ADDI.
+      for (before <- 0 to 3; branchBefore <- Seq(false, true)) {
+        val asm = new Assembler
+        import asm._
+        li(s7, 4) // rounds of training
+        li(s8, 0) // replaced yet?
+        label("round")
+        li(s5, 0)
+        li(s6, 0)
+        for (_ <- 0 until before) nop()
+        if (branchBefore) bne(zero, zero, "far")
+        label("patch")
+        beq(zero, zero, "far")
+        addi(s6, s6, 1)
+        addi(s6, s6, 1)
+        j("joined")
+        label("far")
+        addi(s6, s6, 16)
+        addi(s6, s6, 16)
+        label("joined")
+        addi(s7, s7, -1)
+        bnez(s7, "round")
+        bnez(s8, "finish")
+        li(s8, 1)
+        li(s7, 1)
+        la(t1, "replacement")
+        lw(t2, 0, t1)
+        la(t1, "patch")
+        sw(t2, 0, t1)
+        j("round")
+
+        label("finish")
+        li(t0, MemoryMap.GPIO)
+        sw(s5, 0, t0)
+        sw(s6, 0, t0)
+        label("halt")
+        j("halt")
+        label("replacement")
+        addi(s5, s5, 1)
+
+        core.run(s"stale_guess_${before}_$branchBefore", assemble(), maxCycles = 5000) { soc =>
+          var seen = Vector[Long]()
+          soc.onGpioWrite(value => seen :+= value)
+          soc.waitUntil(seen.size == 2)
+          assert(seen == Vector(1L, 2L), s"with $before instructions before it, branch before it: $branchBefore")
+        }
+      }
+    }
+  }
+}

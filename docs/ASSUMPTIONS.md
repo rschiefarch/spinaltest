@@ -7,9 +7,19 @@
   It is easier to follow, and costs little for 32 registers.
 - 2026-12-23: Reads of unmapped addresses return zero instead of trapping.
 - 2026-12-23: The branch predictor has 32 entries and an 8-deep return stack, and is on by default. The sizes are
-  starting guesses, not tuned. On an ECP5 it costs about 6% of the clock, against a 29% gain in IPC.
+  starting guesses, not tuned. On an ECP5 it costs about 950 LUTs and no clock speed, for a 29% gain in IPC.
 - 2026-12-23: Clock speed is measured on a Lattice ECP5-25F, because free tools support it. No board has
   been chosen, so pins are placed freely.
 - 2026-12-23: The five-stage core stays the default, because it is the one to learn from first.
 - 2026-12-23: In the seven-stage core a write to any CSR restarts the instructions behind it. That is simple
   and safe, costs four cycles, and such writes are rare.
+- 2026-12-23: The dual-issue core issues in order and has eight stages. With seven, choosing a pair held the
+  clock at about 56 MHz.
+- 2026-12-23: In a pair, only one instruction may use memory, the multiplier or the branch unit. A second
+  memory port or multiplier would cost more than these programs would gain.
+- 2026-12-23: Division, CSR and system instructions never pair. They are rare, and it keeps traps simple.
+- 2026-12-23: Predicted return addresses are stored one cycle late in the seven-stage and dual-issue cores, to shorten
+  a slow path. A function whose first instruction is a return may be guessed wrongly, which costs only time.
+- 2026-12-23: There is no `FENCE.I`, so a program that changes its own code may still run a few old instructions
+  that were already fetched. In the seven-stage and dual-issue cores, any CSR write after the change fetches them
+  again. The five-stage core does that only for a trap, `MRET` or a wrongly guessed branch.

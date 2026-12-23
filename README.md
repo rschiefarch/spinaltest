@@ -1,7 +1,7 @@
 # spinaltest: a RISC-V system on a chip in SpinalHDL
 
-A complete small computer to learn SpinalHDL from: a pipelined RV32IM processor, in an easy five-stage
-version and a faster seven-stage one, with
+A complete small computer to learn SpinalHDL from: a pipelined RV32IM processor in three versions (an easy
+five-stage one, a faster seven-stage one, and one that runs up to two instructions per cycle), with
 interrupts and branch prediction, block RAM, a UART, GPIO and a timer. An assembler and test programs are included, so
 no RISC-V compiler is needed.
 
@@ -52,8 +52,10 @@ warnings during simulation; they are harmless.
 | 9 | `soc/Soc.scala` | Putting it together |
 | 10 | `cpu/FetchUnit.scala` | Fetching ahead, a two-in two-out queue, speculative state |
 | 11 | `cpu/SevenStageCpu.scala` | Restructuring a pipeline for clock speed |
+| 12 | `cpu/DualRegisterFile.scala` | Two writes per cycle from memories that allow only one |
+| 13 | `cpu/DualIssueCpu.scala` | Superscalar: pairing instructions, two lanes, precise traps inside a pair |
 
-Choose the processor with `pipeline = FiveStage` (the default) or `SevenStage` in `SocConfig`.
+Choose the processor with `pipeline = FiveStage` (the default), `SevenStage` or `DualIssue` in `SocConfig`.
 
 Then read the tests in `hw/test/riscv`. `LockstepTest` is the interesting one: it runs random
 programs on the CPU and on a software model, and compares every instruction.
@@ -66,29 +68,37 @@ not tried on a board. Speed is work per cycle times clock, averaged over the ben
 
 | Version | Max clock | LUTs | Flip-flops | Work per cycle | Speed |
 |---|---|---|---|---|---|
-| 5-stage, no predictor | 29.7 MHz | 5479 | 1444 | 1.00 | 1.00 |
-| 5-stage, branch table only | 28.8 MHz | 6138 | 1485 | 1.26 | 1.22 |
-| 5-stage | 28.0 MHz | 6223 | 1492 | 1.29 | 1.22 |
-| **7-stage** | **69.4 MHz** | 6649 | 1904 | 1.11 | **2.59** |
+| 5-stage, no predictor | 29.8 MHz | 4935 | 1444 | 1.00 | 1.00 |
+| 5-stage, branch table only | 30.2 MHz | 6022 | 1485 | 1.26 | 1.28 |
+| 5-stage | 33.0 MHz | 5890 | 1492 | 1.29 | 1.43 |
+| 7-stage | 69.5 MHz | 6216 | 1940 | 1.11 | 2.59 |
+| **Dual-issue** | 58.6 MHz | 10200 | 2776 | 1.41 | **2.77** |
 
-Each uses about a quarter of the FPGA's 24,288 LUTs, plus 16 block RAMs and 4 multipliers.
+The FPGA has 24,288 LUTs. Each version also uses 16 block RAMs and 4 multipliers. Placement is partly
+random: single runs of one version differ by up to 10%, so treat small differences with care.
 
-Instructions per cycle (IPC), from `BenchmarkTest`. The ideal is 1.00.
+Instructions per cycle (IPC), from `BenchmarkTest`. The ideal is 1.00, or 2.00 for dual-issue.
 
-| Benchmark | 5-stage, no predictor | 5-stage | 7-stage |
-|---|---|---|---|
-| Sum of 1000 words | 0.57 | 0.80 | 0.67 |
-| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 |
-| CRC-32, bit by bit | 0.66 | 0.82 | 0.69 |
-| 10x10 matrix multiply | 0.60 | 0.70 | 0.63 |
-| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 |
+| Benchmark | 5-stage, no predictor | 5-stage | 7-stage | Dual-issue |
+|---|---|---|---|---|
+| Sum of 1000 words | 0.57 | 0.80 | 0.67 | 1.00 |
+| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 | 0.93 |
+| CRC-32, bit by bit | 0.66 | 0.82 | 0.69 | 0.79 |
+| 10x10 matrix multiply | 0.60 | 0.70 | 0.63 | 0.77 |
+| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 | 0.94 |
 
-The seven-stage core does less per cycle: a wrong branch guess costs four cycles instead of two, and an
-instruction that needs a load straight away waits two cycles instead of one. Its clock more than makes up
-for that. In the five-stage core the slowest path runs from RAM through Execute to the next fetch, all in
+**Deeper.** The seven-stage core does less per cycle: a wrong branch guess costs four cycles instead of two,
+and an instruction that needs a load straight away waits two cycles instead of one. Its clock more than makes
+up for that. In the five-stage core the slowest path runs from RAM through Execute to the next fetch, all in
 one cycle. In the seven-stage core it is only the RAM read and picking out the bytes.
 
-Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes about three minutes):
+**Wider.** The dual-issue core does 27% more per cycle than the seven-stage one, but its clock is 16% lower. So
+it is only about 7% faster, which is close to the noise, for 64% more LUTs. That is the usual lesson about
+superscalar processors: checking and forwarding between two lanes is expensive, and real programs rarely offer
+two independent instructions every cycle. These benchmarks are not arranged for it either: a compiler
+that knew this core would move instructions apart so that more of them pair.
+
+Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes a few minutes):
 
     sbt "runMain riscv.GenerateTimingVariants" && scripts/timing.sh
 
@@ -108,7 +118,9 @@ Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes about thre
 2. **Add a device.** A PWM block needs a component with a `DataBus` and one line in `Soc.scala`.
 3. **Improve the predictor.** The seven-stage core updates its return stack as soon as it predicts a
    call; the five-stage one waits for Execute. Move the better version over.
-4. **Write a program** in `Programs.scala` and run it from a new test.
+4. **Pair more.** Reorder the instructions in `Benchmarks.scala` so that neighbours do not depend on each
+   other, and watch the dual-issue IPC in `BenchmarkTest`.
+5. **Write a program** in `Programs.scala` and run it from a new test.
 
 ## Limits
 
