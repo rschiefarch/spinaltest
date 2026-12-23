@@ -1,0 +1,113 @@
+package riscv.cpu.ooo
+
+import riscv.cpu._
+import spinal.core._
+import spinal.lib._
+
+/** The sizes of the out-of-order core. See docs/OUT-OF-ORDER.md.
+  *
+  * @param isPlainMemory  true for addresses where a load has no side effect, so that one may be
+  *                       done early, or for nothing. Everything else is treated as a device.
+  * @param speculateLoads let a load run before the addresses of all older stores are known
+  */
+case class OooConfig(
+    robEntries: Int = 64,
+    physicalRegisters: Int = 96,
+    checkpoints: Int = 16,
+    integerQueueEntries: Int = 32,
+    longQueueEntries: Int = 8,
+    memoryQueueEntries: Int = 16,
+    loadQueueEntries: Int = 16,
+    storeQueueEntries: Int = 16,
+    fetchQueueEntries: Int = 16,
+    predictorEntries: Int = 128,
+    returnStackDepth: Int = 16,
+    speculateLoads: Boolean = true,
+    isPlainMemory: UInt => Bool = address => address < 0x10000000L
+) {
+  require(Seq(robEntries, checkpoints, loadQueueEntries, storeQueueEntries, fetchQueueEntries, predictorEntries,
+    returnStackDepth).forall(isPow2(_)), "these sizes must be powers of two")
+  require(physicalRegisters > 32 + OooConfig.WIDTH)
+
+  /** Instructions fetched, renamed and finished per cycle. */
+  def width: Int = OooConfig.WIDTH
+
+  def physicalBits: Int   = log2Up(physicalRegisters)
+  def checkpointBits: Int = log2Up(checkpoints)
+  def stackBits: Int      = log2Up(returnStackDepth)
+
+  // One bit more than an index needs: see Age.
+  def tagBits: Int       = log2Up(robEntries) + 1
+  def loadTagBits: Int   = log2Up(loadQueueEntries) + 1
+  def storeTagBits: Int  = log2Up(storeQueueEntries) + 1
+
+  def Physical() = UInt(physicalBits bits)
+  def Tag()      = UInt(tagBits bits)
+  def LoadTag()  = UInt(loadTagBits bits)
+  def StoreTag() = UInt(storeTagBits bits)
+}
+
+object OooConfig {
+  val WIDTH = 4
+}
+
+/** Positions in a circular queue carry one extra bit, which flips each time round. Then two
+  * live positions can be compared without knowing where the queue starts.
+  */
+object Age {
+  def isYounger(a: UInt, than: UInt): Bool = {
+    val distance = a - than
+    distance =/= 0 && !distance.msb
+  }
+  def isOlder(a: UInt, than: UInt): Bool = isYounger(than, a)
+}
+
+/** An instruction as Fetch hands it over. */
+case class Fetched(c: OooConfig) extends Bundle {
+  val pc           = UInt(32 bits)
+  val instruction  = Bits(32 bits)
+  val guessedNext  = UInt(32 bits)
+  val guessedTaken = Bool()              // guessedNext is not simply pc + 4
+  val stackPointer = UInt(c.stackBits bits) // the return stack's pointer before this instruction
+}
+
+/** Throw away wrong work, and continue at `pc`. Comes from a register; valid for one cycle.
+  *
+  * During that cycle nothing is renamed or dispatched, and everything that holds an instruction
+  * for which `kills` is true must forget it by the end of the cycle.
+  */
+case class Recover(c: OooConfig) extends Bundle {
+  val valid        = Bool()
+  val everything   = Bool()              // forget all unfinished instructions...
+  val tag          = c.Tag()             // ...or only those younger than this branch
+  val checkpoint   = UInt(c.checkpointBits bits) // the branch's; meaningless with `everything`
+  val pc           = UInt(32 bits)
+  val stackPointer = UInt(c.stackBits bits) // what the return stack's pointer should be now
+  val pushes       = Bool()              // the branch was a call: write pushAddress at stackPointer
+  val pushAddress  = UInt(32 bits)
+
+  def kills(candidate: UInt): Bool = valid && (everything || Age.isYounger(candidate, than = tag))
+}
+
+/** A value for a physical register. */
+case class PhysicalWrite(c: OooConfig) extends Bundle {
+  val register = c.Physical()
+  val value    = Bits(32 bits)
+}
+
+/** An instruction has done its work, and may finish once all older ones have. */
+case class Completion(c: OooConfig) extends Bundle {
+  val tag            = c.Tag()
+  val exception      = Bool()
+  val exceptionCode  = UInt(4 bits)
+  val exceptionValue = Bits(32 bits)
+}
+
+/** A finished instruction's effect on the register map. */
+case class CommitRename(c: OooConfig) extends Bundle {
+  val writesRd       = Bool()
+  val rd             = UInt(5 bits)
+  val physical       = c.Physical() // now holds the finished value of rd
+  val previous       = c.Physical() // held it before, and is free again
+  val usesCheckpoint = Bool()       // its checkpoint is free again
+}
