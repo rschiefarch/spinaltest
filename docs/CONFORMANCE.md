@@ -10,6 +10,8 @@ Without the first step the suite is cancelled with a message, and the rest of `s
 
 ## Results, 2026-12-24
 
+Measured on commit `a3850fd`, with every core at its usual sizes.
+
 | Suite | Tests | 5-stage | 7-stage | Dual-issue | Out-of-order | Not applicable |
 |---|---|---|---|---|---|---|
 | riscv-tests `rv32ui` (base instructions) | 43 | 41 pass | 41 pass | 41 pass | 41 pass | 2 |
@@ -49,7 +51,7 @@ three groups above, and the `v` versions, which need virtual memory; in the arch
 | [riscv-arch-test](https://github.com/riscv-non-isa/riscv-arch-test) | `6f7f47bd`, the end of the branch `old-framework-2.x` (April 2022) |
 | Container | Ubuntu 24.04, pinned by digest |
 | Compiler | GCC 13.2.0, binutils 2.42 |
-| QEMU | 8.2.2 |
+| QEMU | 8.2.2 (whatever Ubuntu 24.04 offers; the only part that is not pinned, but its results are checked: see below) |
 
 Version 2 of the architectural tests is the last with the expected results in the repository. Version 3 has nearly the same
 tests for `I` and, for `M`, about 30 more cases in each; version 4 is a new design. Neither has been run. Both would need
