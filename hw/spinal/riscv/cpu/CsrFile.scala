@@ -1,0 +1,166 @@
+package riscv.cpu
+
+import spinal.core._
+import spinal.lib._
+
+object Csr {
+  val MSTATUS   = 0x300
+  val MISA      = 0x301
+  val MIE       = 0x304
+  val MTVEC     = 0x305
+  val MSCRATCH  = 0x340
+  val MEPC      = 0x341
+  val MCAUSE    = 0x342
+  val MTVAL     = 0x343
+  val MIP       = 0x344
+  val MCYCLE    = 0xb00
+  val MINSTRET  = 0xb02
+  val MCYCLEH   = 0xb80
+  val MINSTRETH = 0xb82
+  val CYCLE     = 0xc00
+  val INSTRET   = 0xc02
+  val CYCLEH    = 0xc80
+  val INSTRETH  = 0xc82
+  val MVENDORID = 0xf11
+  val MARCHID   = 0xf12
+  val MIMPID    = 0xf13
+  val MHARTID   = 0xf14
+
+  private val all = Seq(MSTATUS, MISA, MIE, MTVEC, MSCRATCH, MEPC, MCAUSE, MTVAL, MIP, MCYCLE, MINSTRET, MCYCLEH,
+    MINSTRETH, CYCLE, INSTRET, CYCLEH, INSTRETH, MVENDORID, MARCHID, MIMPID, MHARTID)
+
+  def exists(address: UInt): Bool     = all.map(address === _).reduce(_ || _)
+  def isReadOnly(address: UInt): Bool = address(11 downto 10) === 3
+}
+
+object Cause {
+  val FETCH_MISALIGNED   = 0
+  val ILLEGAL            = 2
+  val BREAKPOINT         = 3
+  val LOAD_MISALIGNED    = 4
+  val STORE_MISALIGNED   = 6
+  val ECALL_M            = 11
+  val TIMER_INTERRUPT    = 7
+  val EXTERNAL_INTERRUPT = 11
+}
+
+case class Trap() extends Bundle {
+  val interrupt = Bool()
+  val code      = UInt(4 bits)
+  val pc        = UInt(32 bits)
+  val value     = Bits(32 bits)
+}
+
+/** Machine-mode control and status registers: traps, interrupt enables, counters. */
+class CsrFile extends Component {
+  val io = new Bundle {
+    val address   = in UInt (12 bits)
+    val readData  = out Bits (32 bits)
+    val write     = slave Flow (Bits(32 bits))
+
+    val trap       = slave Flow (Trap())
+    val mret       = in Bool ()
+    val trapVector = out UInt (32 bits)
+    val returnPc   = out UInt (32 bits)
+
+    val timerInterrupt    = in Bool ()
+    val externalInterrupt = in Bool ()
+    val interrupt         = master Flow (UInt(4 bits)) // pending and enabled, with its cause
+
+    val retired = in Bool ()
+  }
+
+  private val interruptsOn         = RegInit(False) // mstatus.MIE
+  private val previousInterruptsOn = RegInit(False) // mstatus.MPIE
+  private val timerEnable          = RegInit(False) // mie.MTIE
+  private val externalEnable       = RegInit(False) // mie.MEIE
+  private val mtvec                = RegInit(U(0, 32 bits))
+  private val mepc                 = RegInit(U(0, 32 bits))
+  private val mscratch             = RegInit(B(0, 32 bits))
+  private val mtval                = RegInit(B(0, 32 bits))
+  private val causeInterrupt       = RegInit(False)
+  private val causeCode            = RegInit(U(0, 4 bits))
+  private val mcycle               = RegInit(U(0, 64 bits))
+  private val minstret             = RegInit(U(0, 64 bits))
+
+  mcycle := mcycle + 1
+  when(io.retired) { minstret := minstret + 1 }
+
+  io.trapVector := mtvec
+  io.returnPc   := mepc
+
+  private val timerPending    = io.timerInterrupt && timerEnable
+  private val externalPending = io.externalInterrupt && externalEnable
+  io.interrupt.valid   := interruptsOn && (timerPending || externalPending)
+  io.interrupt.payload := externalPending ? U(Cause.EXTERNAL_INTERRUPT, 4 bits) | U(Cause.TIMER_INTERRUPT, 4 bits)
+
+  // ---- Reads ----
+  io.readData := 0
+  switch(io.address) {
+    is(Csr.MSTATUS) {
+      io.readData(3)            := interruptsOn
+      io.readData(7)            := previousInterruptsOn
+      io.readData(12 downto 11) := B"11" // MPP: machine mode is the only mode
+    }
+    is(Csr.MISA) { io.readData := B(0x40001100L, 32 bits) } // RV32, I and M
+    is(Csr.MIE) {
+      io.readData(7)  := timerEnable
+      io.readData(11) := externalEnable
+    }
+    is(Csr.MIP) {
+      io.readData(7)  := io.timerInterrupt
+      io.readData(11) := io.externalInterrupt
+    }
+    is(Csr.MTVEC) { io.readData := mtvec.asBits }
+    is(Csr.MSCRATCH) { io.readData := mscratch }
+    is(Csr.MEPC) { io.readData := mepc.asBits }
+    is(Csr.MCAUSE) { io.readData := causeInterrupt ## B(0, 27 bits) ## causeCode }
+    is(Csr.MTVAL) { io.readData := mtval }
+    is(Csr.MCYCLE, Csr.CYCLE) { io.readData := mcycle(31 downto 0).asBits }
+    is(Csr.MCYCLEH, Csr.CYCLEH) { io.readData := mcycle(63 downto 32).asBits }
+    is(Csr.MINSTRET, Csr.INSTRET) { io.readData := minstret(31 downto 0).asBits }
+    is(Csr.MINSTRETH, Csr.INSTRETH) { io.readData := minstret(63 downto 32).asBits }
+    is(Csr.MVENDORID, Csr.MARCHID, Csr.MIMPID, Csr.MHARTID) {}
+  }
+
+  // ---- Writes ----
+  when(io.write.valid) {
+    val data = io.write.payload
+    switch(io.address) {
+      is(Csr.MSTATUS) {
+        interruptsOn         := data(3)
+        previousInterruptsOn := data(7)
+      }
+      is(Csr.MIE) {
+        timerEnable    := data(7)
+        externalEnable := data(11)
+      }
+      is(Csr.MTVEC) { mtvec := (data(31 downto 2) ## B"00").asUInt } // direct mode only
+      is(Csr.MSCRATCH) { mscratch := data }
+      is(Csr.MEPC) { mepc := (data(31 downto 2) ## B"00").asUInt }
+      is(Csr.MCAUSE) {
+        causeInterrupt := data(31)
+        causeCode      := data(3 downto 0).asUInt
+      }
+      is(Csr.MTVAL) { mtval := data }
+      is(Csr.MCYCLE) { mcycle(31 downto 0) := data.asUInt }
+      is(Csr.MCYCLEH) { mcycle(63 downto 32) := data.asUInt }
+      is(Csr.MINSTRET) { minstret(31 downto 0) := data.asUInt }
+      is(Csr.MINSTRETH) { minstret(63 downto 32) := data.asUInt }
+    }
+  }
+
+  // ---- Trap entry and return ----
+  when(io.trap.valid) {
+    previousInterruptsOn := interruptsOn
+    interruptsOn         := False
+    mepc                 := io.trap.pc
+    mtval                := io.trap.value
+    causeInterrupt       := io.trap.interrupt
+    causeCode            := io.trap.code
+  }
+  when(io.mret) {
+    interruptsOn         := previousInterruptsOn
+    previousInterruptsOn := True
+  }
+}

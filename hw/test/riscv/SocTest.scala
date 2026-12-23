@@ -1,0 +1,247 @@
+package riscv
+
+import org.scalatest.funsuite.AnyFunSuite
+import riscv.cpu.{Cause, Csr}
+import riscv.soc.MemoryMap
+import riscv.software._
+import riscv.software.Reg._
+
+/** The sample programs, run on the whole chip. */
+class ProgramTest extends AnyFunSuite {
+  for (core <- SocBench.cores) {
+    test(s"$core, primes: prints a greeting and the primes below 50") {
+      core.run("primes", Programs.primes, maxCycles = 40000) { soc =>
+        val expected = "Hello from RISC-V!\nPrimes: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 \n"
+        soc.waitUntil(soc.gpio == 1)
+        soc.cycles(20 * 10 * SocBench.clocksPerBit) // let the transmit FIFO drain
+        println(soc.uartOutput)
+        assert(soc.uartOutput.toString == expected)
+      }
+    }
+
+    test(s"$core, blink: the timer interrupt toggles the LED at an exact average rate") {
+      val halfPeriod = 500
+      core.run("blink", Programs.blink(halfPeriod), maxCycles = 20000) { soc =>
+        var cycle   = 0
+        var last    = soc.gpio
+        var toggles = Vector[Int]()
+        while (toggles.size < 11) {
+          soc.cycles(1)
+          cycle += 1
+          if (soc.gpio != last) { toggles :+= cycle; last = soc.gpio }
+        }
+        // Interrupt latency varies by a few cycles, but must never add up.
+        val drift = (toggles.last - toggles.head) - 10 * halfPeriod
+        assert(math.abs(drift) <= 5, s"toggled at $toggles")
+      }
+    }
+
+    test(s"$core, echo: the receive interrupt returns text in capitals") {
+      core.run("echo", Programs.echo, maxCycles = 20000) { soc =>
+        soc.cycles(100)
+        soc.sendUart("Hello, spinal {42}!")
+        soc.cycles(5 * 10 * SocBench.clocksPerBit)
+        assert(soc.uartOutput.toString == "HELLO, SPINAL {42}!")
+      }
+    }
+  }
+}
+
+/** Runs random programs on the CPU and the reference model side by side. */
+class LockstepTest extends AnyFunSuite {
+  for {
+    core <- SocBench.fiveStageNoPredictor +: SocBench.cores
+    seed <- 1 to 40
+  } test(s"$core, random program $seed matches the reference model") {
+    val program = RandomProgram(seed, length = 500, repeats = 5)
+    val model   = new ReferenceModel(program, SocBench.ramBytes)
+    core.run(s"random$seed", program, maxCycles = 60000, seed) { soc =>
+      var retired = 0
+      soc.onRetire { actual =>
+        val expected = model.step()
+        assert(actual == expected, s"instruction $retired: the CPU did [$actual], expected [$expected]")
+        retired += 1
+      }
+      soc.waitUntil(soc.gpio == RandomProgram.DONE)
+      assert(retired > 1000, s"only $retired instructions ran")
+    }
+  }
+}
+
+/** Traps, checked one cause at a time. */
+class TrapTest extends AnyFunSuite {
+  for (core <- SocBench.cores) {
+    /** Runs `faulting`, and checks what the trap handler sees in the CSRs. */
+    def expectTrap(name: String, cause: Int, value: Option[Long])(faulting: Assembler => Unit): Unit =
+      test(s"$core, trap: $name") {
+        val asm = new Assembler
+        import asm._
+        la(t0, "handler")
+        csrw(Csr.MTVEC, t0)
+        li(s1, MemoryMap.GPIO)
+        li(s2, 0) // counts instructions that must not run
+        li(s3, 0x101)
+        faulting(asm)
+        addi(s2, s2, 1) // younger than the fault: must be discarded
+        addi(s2, s2, 1)
+        label("halt")
+        j("halt")
+        label("handler")
+        for (csr <- Seq(Csr.MCAUSE, Csr.MEPC, Csr.MTVAL)) {
+          csrr(t1, csr)
+          sw(t1, 0, s1)
+        }
+        sw(s2, 0, s1)
+        li(t1, 0x600d)
+        sw(t1, 0, s1)
+        j("halt")
+        val program = assemble()
+
+        core.run(s"trap_${name.replace(' ', '_')}", program, maxCycles = 2000) { soc =>
+          var seen = Vector[Long]()
+          soc.onGpioWrite(value => seen :+= value)
+          soc.waitUntil(soc.gpio == 0x600d)
+          val faultPc = addressOf("fault").toLong
+          assert(seen.take(4) == Vector(cause.toLong, faultPc, value.getOrElse(faultPc), 0L))
+        }
+      }
+
+    expectTrap("ecall", Cause.ECALL_M, Some(0)) { asm => asm.label("fault"); asm.ecall() }
+    expectTrap("ebreak", Cause.BREAKPOINT, None) { asm => asm.label("fault"); asm.ebreak() }
+    expectTrap("illegal instruction", Cause.ILLEGAL, Some(0xffffffffL)) { asm =>
+      asm.label("fault"); asm.word(0xffffffffL)
+    }
+    expectTrap("write to a read-only CSR", Cause.ILLEGAL, Some(0xc0001073L)) { asm =>
+      asm.label("fault"); asm.csrw(Csr.CYCLE, zero)
+    }
+    expectTrap("misaligned load", Cause.LOAD_MISALIGNED, Some(0x102)) { asm =>
+      asm.label("fault"); asm.lw(s2, 1, s3)
+    }
+    expectTrap("misaligned store", Cause.STORE_MISALIGNED, Some(0x101)) { asm =>
+      asm.label("fault"); asm.sh(s2, 0, s3)
+    }
+    expectTrap("misaligned jump", Cause.FETCH_MISALIGNED, Some(0x102)) { asm =>
+      asm.label("fault"); asm.jalr(s2, s3, 1)
+    }
+
+    test(s"$core, no interrupt is taken while interrupts are off") {
+      val asm = new Assembler
+      import asm._
+      la(t0, "handler")
+      csrw(Csr.MTVEC, t0)
+      li(s4, MemoryMap.TIMER)
+      li(s5, 0) // interrupts taken
+      li(s6, 0) // interrupts taken in the wrong place
+      la(s8, "off")
+      la(s9, "on")
+      li(t0, 1 << 7)
+      csrw(Csr.MIE, t0)
+      sw(zero, 12, s4)
+      sw(zero, 8, s4)
+      csrrsi(zero, Csr.MSTATUS, 1 << 3)
+      li(s0, 1000)
+      label("loop")
+      nop()
+      nop()
+      csrrci(zero, Csr.MSTATUS, 1 << 3)
+      label("off") // from here...
+      nop()
+      nop()
+      csrrsi(zero, Csr.MSTATUS, 1 << 3)
+      label("on") // ...up to here, the handler must not run
+      addi(s0, s0, -1)
+      bnez(s0, "loop")
+      csrrci(zero, Csr.MSTATUS, 1 << 3)
+      li(t0, MemoryMap.GPIO)
+      sw(s5, 0, t0)
+      sw(s6, 0, t0)
+      label("halt")
+      j("halt")
+
+      label("handler")
+      addi(s5, s5, 1)
+      csrr(t1, Csr.MEPC)
+      bltu(t1, s8, "allowed")
+      bgeu(t1, s9, "allowed")
+      addi(s6, s6, 1)
+      label("allowed")
+      lw(t2, 0, s4)
+      andi(t3, s5, 31)
+      add(t2, t2, t3)
+      addi(t2, t2, 40) // a different gap each time
+      sw(t2, 8, s4)
+      mret()
+
+      core.run("critical_section", assemble(), maxCycles = 200000) { soc =>
+        var writes = Vector[Long]()
+        soc.onGpioWrite(value => writes :+= value)
+        soc.waitUntil(writes.size == 2)
+        assert(writes(0) > 100, "too few interrupts to prove anything")
+        assert(writes(1) == 0, s"of ${writes(0)} interrupts, ${writes(1)} came while they were off")
+      }
+    }
+
+    test(s"$core, interrupts at every moment leave the interrupted program unharmed") {
+      // A checksum loop runs while a fast timer interrupts it. Its result must not change.
+      def program(withInterrupts: Boolean): Seq[BigInt] = {
+        val asm = new Assembler
+        import asm._
+        la(t0, "handler")
+        csrw(Csr.MTVEC, t0)
+        li(s4, MemoryMap.TIMER)
+        li(s5, 0)
+        li(t0, 1 << 7)
+        csrw(Csr.MIE, t0)
+        if (withInterrupts) {
+          sw(zero, 12, s4)
+          sw(zero, 8, s4)
+          csrrsi(zero, Csr.MSTATUS, 1 << 3)
+        }
+        li(s0, 300) // loop count
+        li(s1, 0x12345678)
+        li(s2, 0x3000)
+        label("loop")
+        sw(s1, 0, s2)
+        lw(t1, 0, s2)
+        mul(t2, t1, s0)
+        divu(t3, t2, s0)
+        add(s1, s1, t3)
+        xori(s1, s1, 0x155)
+        addi(s0, s0, -1)
+        bnez(s0, "loop")
+        csrrci(zero, Csr.MSTATUS, 1 << 3)
+        li(t0, MemoryMap.GPIO)
+        sw(s5, 0, t0) // how many interrupts ran
+        ori(s1, s1, 1) // never zero
+        sw(s1, 0, t0)
+        label("halt")
+        j("halt")
+
+        label("handler") // uses registers the loop does not touch
+        addi(s5, s5, 1)
+        lw(s6, 0, s4)
+        andi(s7, s5, 63)
+        addi(s7, s7, 20) // a different gap each time, to hit every pipeline state
+        add(s6, s6, s7)
+        sw(s6, 8, s4)
+        mret()
+        assemble()
+      }
+
+      def outcome(withInterrupts: Boolean): (Long, Long) = {
+        var writes = Vector[Long]()
+        core.run(s"interrupts_$withInterrupts", program(withInterrupts), maxCycles = 100000) { soc =>
+          soc.onGpioWrite(value => writes :+= value)
+          soc.waitUntil(writes.size == 2)
+        }
+        (writes(0), writes(1))
+      }
+
+      val (noInterrupts, expected) = outcome(withInterrupts = false)
+      val (interrupts, actual)     = outcome(withInterrupts = true)
+      assert(noInterrupts == 0)
+      assert(interrupts > 100, "too few interrupts to prove anything")
+      assert(actual == expected)
+    }
+  }
+}

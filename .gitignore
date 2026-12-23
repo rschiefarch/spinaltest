@@ -1,0 +1,11 @@
+target/
+build/
+.bsp/
+.metals/
+.bloop/
+.idea/
+*.class
+simWorkspace/
+tmp/
+hw/gen/*
+!hw/gen/.gitkeep

@@ -1,0 +1,46 @@
+package riscv.cpu
+
+import spinal.core._
+import spinal.lib._
+
+/** One finished instruction. The tests compare these with a software model. */
+case class RetireTrace() extends Bundle {
+  val pc          = UInt(32 bits)
+  val instruction = Bits(32 bits)
+  val writesRd    = Bool()
+  val rd          = UInt(5 bits)
+  val value       = Bits(32 bits)
+}
+
+/** What happened in this cycle, for measuring performance. In a cycle where nothing
+  * completes and no wait is flagged, the pipeline was refilling after a flush.
+  */
+case class CoreEvents() extends Bundle {
+  val completed    = UInt(2 bits) // number of instructions
+  val busWait      = Bool()
+  val mulDivWait   = Bool()
+  val dataWait     = Bool() // an instruction waited for an earlier one's result
+  val branch       = Bool()
+  val mispredicted = Bool()
+}
+
+class CoreIo(fetchWords: Int, retireWidth: Int) extends Bundle {
+  val iBus              = master(InstructionBus(fetchWords))
+  val dBus              = master(DataBus())
+  val timerInterrupt    = in Bool ()
+  val externalInterrupt = in Bool ()
+
+  // Only the tests use these two. In a real chip nothing reads them, so SpinalHDL
+  // removes them and the logic behind them.
+  val trace  = Vec.fill(retireWidth)(master Flow (RetireTrace()))
+  val events = out(CoreEvents())
+}
+
+/** What every version of the processor looks like from outside.
+  *
+  * @param fetchWords  instructions fetched at a time
+  * @param retireWidth most instructions that can finish in one cycle
+  */
+abstract class Core(val fetchWords: Int, val retireWidth: Int) extends Component {
+  val io = new CoreIo(fetchWords, retireWidth)
+}
