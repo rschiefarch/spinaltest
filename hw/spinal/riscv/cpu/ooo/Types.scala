@@ -8,6 +8,7 @@ import spinal.lib._
   *
   * @param isPlainMemory  true for addresses where a load has no side effect, so that one may be
   *                       done early, or for nothing. Everything else is treated as a device.
+  * @param historyEntries of each of the two branch history tables; 0 for none
   * @param speculateLoads let a load run before the addresses of all older stores are known
   */
 case class OooConfig(
@@ -22,6 +23,7 @@ case class OooConfig(
     fetchQueueEntries: Int = 16,
     predictorEntries: Int = 128,
     returnStackDepth: Int = 16,
+    historyEntries: Int = 256,
     speculateLoads: Boolean = true,
     isPlainMemory: UInt => Bool = address => address < 0x10000000L
 ) {
@@ -68,7 +70,9 @@ case class Fetched(c: OooConfig) extends Bundle {
   val instruction  = Bits(32 bits)
   val guessedNext  = UInt(32 bits)
   val guessedTaken = Bool()              // guessedNext is not simply pc + 4
-  val stackPointer = UInt(c.stackBits bits) // the return stack's pointer before this instruction
+  val stackPointer = UInt(c.stackBits bits) // the return stack's pointer before this instruction...
+  val stackTop     = UInt(32 bits)          // ...and the address it pointed at
+  val history      = UInt(BranchHistory.BITS bits) // how Fetch got here
 }
 
 /** Throw away wrong work, and continue at `pc`. Comes from a register; valid for one cycle.
@@ -83,8 +87,9 @@ case class Recover(c: OooConfig) extends Bundle {
   val checkpoint   = UInt(c.checkpointBits bits) // the branch's; meaningless with `everything`
   val pc           = UInt(32 bits)
   val stackPointer = UInt(c.stackBits bits) // what the return stack's pointer should be now
-  val pushes       = Bool()              // the branch was a call: write pushAddress at stackPointer
-  val pushAddress  = UInt(32 bits)
+  val writesStack  = Bool()              // write stackTop at stackPointer: a call's new entry, or the
+  val stackTop     = UInt(32 bits)       // old one again, in case wrong calls have overwritten it
+  val history      = UInt(BranchHistory.BITS bits) // the way to `pc`
 
   def kills(candidate: UInt): Bool = valid && (everything || Age.isYounger(candidate, than = tag))
 }

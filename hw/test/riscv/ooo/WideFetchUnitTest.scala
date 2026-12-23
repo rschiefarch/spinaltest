@@ -7,16 +7,21 @@ import scala.collection.mutable
 import scala.util.Random
 
 /** An instruction as the test takes it out of the queue. */
-case class Taken(pc: Long, instruction: Long, guessedNext: Long, guessedTaken: Boolean, stackPointer: Int)
+case class Taken(pc: Long, instruction: Long, guessedNext: Long, guessedTaken: Boolean, stackPointer: Int, stackTop: Long,
+    history: Long = 0)
 
 class WideFetchUnitTest extends BlockTest {
-  private val c           = OooConfig()
+  private val c           = OooConfig(historyEntries = 0) // most tests know what the branch tables will say
   private val RESET       = 0x80L
   private val STACK       = c.returnStackDepth
   private lazy val compiled = compile("WideFetchUnit")(new WideFetchUnit(RESET, c))
 
   /** With tables so large that no branch in the test programs pushes out another. */
   private lazy val roomy = compile("WideFetchUnit_roomy")(new WideFetchUnit(RESET, c.copy(predictorEntries = 1024)))
+
+  private lazy val withHistory = compile("WideFetchUnit_history")(new WideFetchUnit(RESET, OooConfig()))
+  private lazy val roomyWithHistory =
+    compile("WideFetchUnit_roomy_history")(new WideFetchUnit(RESET, OooConfig(predictorEntries = 1024)))
 
   private def wrap(address: Long): Long = address & 0xffffffffL
 
@@ -26,16 +31,21 @@ class WideFetchUnitTest extends BlockTest {
   private def stackAfter(pointer: Int, isCall: Boolean, isReturn: Boolean): Int =
     (pointer + (if (isCall) 1 else 0) - (if (isReturn) 1 else 0) + STACK) % STACK
 
+  private def historyAfter(i: Taken): Long =
+    if (i.guessedTaken) HistoryModel.after(i.history, i.pc, i.guessedNext) else i.history
+
   /** Drives the ports, plays the instruction memory, and checks what must hold at all times:
     *
     *  - after a recovery, the first instruction is the one at its address,
     *  - after that, each one comes from where the one before it said Fetch would go,
     *  - it is what memory holds there,
-    *  - without a guess, that is the next address.
+    *  - without a guess, that is the next address,
+    *  - its history is made of the jumps since the recovery.
     */
   private class Bench(val dut: WideFetchUnit) {
     val clock             = new Clock(dut.clockDomain)
     private var expected  = RESET
+    private var history   = 0L
     var delivered         = 0L
 
     dut.clockDomain.onSamplings {
@@ -56,6 +66,9 @@ class WideFetchUnitTest extends BlockTest {
     dut.io.outcome.taken     #= false
     dut.io.outcome.isCall    #= false
     dut.io.outcome.isReturn  #= false
+    dut.io.outcomeHistory.history       #= 0
+    dut.io.outcomeHistory.isConditional #= false
+    dut.io.outcomeHistory.wrong         #= false
     dut.io.iBus.instruction  #= 0
     clock.start()
 
@@ -66,29 +79,32 @@ class WideFetchUnitTest extends BlockTest {
       val valid = dut.io.heads.map(_.valid.toBoolean)
       assert(valid == valid.sortBy(!_), s"the heads are not contiguous: $valid")
       val result = dut.io.heads.take(valid.count(identity)).map(h => Taken(h.pc.toLong, h.instruction.toLong,
-        h.guessedNext.toLong, h.guessedTaken.toBoolean, h.stackPointer.toInt)).toSeq
-      result.foldLeft(expected) { (pc, h) =>
+        h.guessedNext.toLong, h.guessedTaken.toBoolean, h.stackPointer.toInt, h.stackTop.toLong, h.history.toLong)).toSeq
+      result.foldLeft((expected, history)) { case ((pc, route), h) =>
         assert(h.pc == pc, f"cycle ${clock.cycle}: got $h, expected pc $pc%x")
         assert(h.instruction == memoryAt(pc), s"cycle ${clock.cycle}: wrong instruction in $h")
         if (!h.guessedTaken) assert(h.guessedNext == wrap(pc + 4), s"cycle ${clock.cycle}: not a guess, but $h")
-        h.guessedNext & ~3L
+        assert(h.history == route, s"cycle ${clock.cycle}: wrong history in $h")
+        (h.guessedNext & ~3L, historyAfter(h))
       }
       result
     }
 
     def pop(instructions: Seq[Taken]): Unit = {
       dut.io.popCount #= instructions.size
-      for (last <- instructions.lastOption) expected = last.guessedNext & ~3L
+      for (last <- instructions.lastOption) { expected = last.guessedNext & ~3L; history = historyAfter(last) }
       delivered += instructions.size
     }
 
-    def recover(pc: Long, stackPointer: Int = 0, pushAddress: Option[Long] = None): Unit = {
+    def recover(pc: Long, stackPointer: Int = 0, pushAddress: Option[Long] = None, route: Long = 0): Unit = {
       dut.io.recover.valid        #= true
       dut.io.recover.pc           #= pc
       dut.io.recover.stackPointer #= stackPointer
-      dut.io.recover.pushes       #= pushAddress.nonEmpty
-      dut.io.recover.pushAddress  #= pushAddress.getOrElse(0xbad0L)
+      dut.io.recover.writesStack  #= pushAddress.nonEmpty
+      dut.io.recover.stackTop     #= pushAddress.getOrElse(0xbad0L)
+      dut.io.recover.history      #= route
       expected = pc & ~3L
+      history  = route
     }
 
     def outcome(pc: Long, target: Long, taken: Boolean = true, isCall: Boolean = false, isReturn: Boolean = false): Unit = {
@@ -243,7 +259,7 @@ class WideFetchUnitTest extends BlockTest {
       for (pointer <- Seq(0, 3, STACK - 1)) {
         val inside = (pointer + 1) % STACK
         // The call was predicted. In the function, Fetch went wrong and took one return too many.
-        assert(bench.follow(2, call, pointer).last == Taken(function, memoryAt(function), function + 4, false, inside))
+        assert(bench.follow(2, call, pointer).last.copy(history = 0) == Taken(function, memoryAt(function), function + 4, false, inside, call + 4))
         bench.follow(1, 0x4100, inside)
         for (_ <- 0 until 5) bench.popAll()
         // Back at the return, with the pointer that belongs there: it still goes to the call.
@@ -324,6 +340,7 @@ class WideFetchUnitTest extends BlockTest {
         if (known) for (i <- taken) {
           exact += 1
           assert(i.stackPointer == pointer, s"the stack pointer of $i")
+          for (top <- stack(pointer)) assert(i.stackTop == top, f"the newest return address of $i is $top%x")
           val guess = tables.lookUp(i.pc).filter(_.counter >= 2)
           assert(i.guessedTaken == guess.nonEmpty, s"$i, but the table says $guess")
           for (g <- guess) {
@@ -364,14 +381,16 @@ class WideFetchUnitTest extends BlockTest {
     * In a "steady" program every branch always does the same. Once the tables have seen them all,
     * there must be no wrong guess at all, and that includes all the returns.
     */
-  for (steady <- Seq(false, true); seed <- 1 to 5) test(
-    s"follows a random program with functions${if (steady) " and steady branches" else ""}, seed $seed") {
+  for (steady <- Seq(false, true); history <- Seq(false, true); seed <- 1 to 5) test(
+    s"follows a random program with functions${if (steady) " and steady branches" else ""}" +
+      s"${if (history) ", using history" else ""}, seed $seed") {
     sealed trait Kind
     case class Branch(target: Long, percentTaken: Int) extends Kind
     case class Call(target: Long)                       extends Kind
     case object Return                                  extends Kind
 
-    simulate(s"program${seed}_$steady", seed, if (steady) roomy else compiled) { bench =>
+    val unit = if (history) { if (steady) roomyWithHistory else withHistory } else if (steady) roomy else compiled
+    simulate(s"program${seed}_${steady}_$history", seed, unit) { bench =>
       val random  = new Random(seed)
       val program = mutable.Map[Long, Kind]()
 
@@ -412,7 +431,8 @@ class WideFetchUnitTest extends BlockTest {
         for (p <- recovery) {
           val (isCall, isReturn) = (p.kind.isInstanceOf[Call], p.kind == Return)
           bench.recover(p.next, stackAfter(p.taken.stackPointer, isCall, isReturn),
-            if (isCall) Some(p.taken.pc + 4) else None)
+            if (isCall) Some(p.taken.pc + 4) else if (isReturn) None else Some(p.taken.stackTop),
+            if (p.jumps) HistoryModel.after(p.taken.history, p.taken.pc, p.next) else p.taken.history)
           recovery = None
           onPath   = true
           bench.next()
@@ -448,6 +468,9 @@ class WideFetchUnitTest extends BlockTest {
           pending -= p
           resolved += 1
           bench.outcome(p.taken.pc, if (p.jumps) p.next else p.taken.pc + 64, p.jumps, p.kind.isInstanceOf[Call], p.kind == Return)
+          bench.dut.io.outcomeHistory.history       #= p.taken.history
+          bench.dut.io.outcomeHistory.isConditional #= p.kind.isInstanceOf[Branch]
+          bench.dut.io.outcomeHistory.wrong         #= p.taken.guessedNext != p.next
           if (p.taken.guessedNext != p.next) { recovery = Some(p); wrong += 1; if (executed > 20000) lateWrong += 1 }
         }
         bench.next()
@@ -455,9 +478,9 @@ class WideFetchUnitTest extends BlockTest {
       info(s"$resolved branches, $wrong wrong guesses, $wrongReturns of $returns returns wrong")
       assert(returns > 100)
       if (steady) assert(lateWrong == 0, "wrong guesses in a program that always does the same")
-      // A wrong path that returns and then calls overwrites an entry. These programs are full of
-      // wrong paths, so that is not rare here. But most returns must still be right.
-      else assert(wrong > 1000 && wrongReturns * 2 < returns)
+      // A wrong path with two returns and then a call overwrites an entry that is not restored.
+      // These programs are full of wrong paths, but it must still be rare.
+      else assert(wrong > 1000 && wrongReturns * 12 < returns)
     }
   }
 }

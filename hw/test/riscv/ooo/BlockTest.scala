@@ -44,8 +44,9 @@ abstract class BlockTest extends AnyFunSuite {
     recover.checkpoint   #= 0
     recover.pc           #= 0
     recover.stackPointer #= 0
-    recover.pushes       #= false
-    recover.pushAddress  #= 0
+    recover.writesStack  #= false
+    recover.stackTop     #= 0
+    recover.history      #= 0
   }
 
   implicit class MoreRandom(random: Random) {

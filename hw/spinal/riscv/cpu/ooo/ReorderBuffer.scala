@@ -310,8 +310,9 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
   io.flush.everything   := True
   io.flush.pc           := flushLogic.pc
   io.flush.stackPointer := flushLogic.stackPointer
-  io.flush.pushes       := False
-  io.flush.pushAddress  := 0
+  io.flush.writesStack  := False // a wrong entry costs only a wrong guess, and flushes are rare
+  io.flush.stackTop     := 0
+  io.flush.history      := 0 // starts afresh
   io.flush.tag          := 0
   io.flush.checkpoint   := 0
 }

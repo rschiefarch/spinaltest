@@ -281,6 +281,23 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
   }
 
   // ------------------------------------------------------------------
+  // What only a wrong guess needs, kept once per checkpoint and not in every queue entry
+  // ------------------------------------------------------------------
+  val forRepair = new Area {
+    case class Saved() extends Bundle {
+      val stackTop = UInt(32 bits)
+      val history  = UInt(BranchHistory.BITS bits)
+    }
+    val memory    = Mem(Saved(), checkpoints)
+    val transfers = Vec(SLOTS.map(i => group.valid(i) && group.slots(i).isTransfer)).asBits // at most one
+    val saved     = Saved()
+    saved.stackTop := MuxOH(transfers, group.slots.map(_.fetched.stackTop))
+    saved.history  := MuxOH(transfers, group.slots.map(_.fetched.history))
+    // Without a branch there may be no free checkpoint, and then the number is that of one in use.
+    memory.write(renamer.io.checkpoint, saved, enable = dispatch.fire && transfers.orR)
+  }
+
+  // ------------------------------------------------------------------
   // Read registers, then execute
   // ------------------------------------------------------------------
   private var nextReadPort  = 0
@@ -400,6 +417,7 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     val rd          = op.instruction(11 downto 7).asUInt
     val rs1         = op.instruction(19 downto 15).asUInt
     val isCall      = isJump && Link.isLink(rd)
+    val saved       = forRepair.memory.readAsync(op.checkpoint)
     val isReturn    = control.isJalr && Link.isLink(rs1) && rs1 =/= rd
 
     when(isTransfer && misaligned) {
@@ -413,8 +431,9 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     wrongGuess.tag          := port.execute.tag
     wrongGuess.checkpoint   := op.checkpoint
     wrongGuess.pc           := next
-    wrongGuess.pushes       := isCall
-    wrongGuess.pushAddress  := following
+    wrongGuess.writesStack  := isCall || !isReturn // after a return, the entry below it is the newest
+    wrongGuess.stackTop     := isCall ? following | saved.stackTop
+    wrongGuess.history      := taken ? BranchHistory.after(saved.history, op.pc, target) | saved.history
     wrongGuess.stackPointer := op.stackPointer
     when(isCall && !isReturn) { wrongGuess.stackPointer := op.stackPointer + 1 }
     when(isReturn && !isCall) { wrongGuess.stackPointer := op.stackPointer - 1 }
@@ -427,6 +446,9 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     outcome.payload.taken     := taken
     outcome.payload.isCall    := isCall
     outcome.payload.isReturn  := isReturn
+    fetchUnit.io.outcomeHistory.history       := saved.history
+    fetchUnit.io.outcomeHistory.isConditional := control.isBranch
+    fetchUnit.io.outcomeHistory.wrong         := wrong
   }
 
   // ---- Multiplication and division ----

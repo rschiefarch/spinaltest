@@ -279,7 +279,7 @@ class ReorderBufferBench(robEntries: Int) {
 
       assert(rob.flush.valid.toBoolean == flush.nonEmpty, s"cycle $time: flush; expected $flush")
       for (f <- flush) {
-        assert(rob.flush.everything.toBoolean && !rob.flush.pushes.toBoolean)
+        assert(rob.flush.everything.toBoolean && !rob.flush.writesStack.toBoolean)
         assert(rob.flush.pc.toLong == f.pc, f"cycle $time: flush to ${rob.flush.pc.toLong}%x instead of ${f.pc}%x")
         assert(rob.flush.stackPointer.toInt == f.stackPointer, s"cycle $time: stack pointer after a flush")
       }

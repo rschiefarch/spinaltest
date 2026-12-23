@@ -84,6 +84,7 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
     val iBus     = master(InstructionBus(4))
     val recover  = in(Recover(c)) // forget everything and continue at its pc
     val outcome  = slave Flow (BranchOutcome())
+    val outcomeHistory = in(HistoryOutcome()) // of the same branch
     val heads    = Vec.fill(4)(master Flow (Fetched(c)))
     val popCount = in UInt (3 bits) // ignored while recovering
   }
@@ -112,11 +113,13 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
     val guessedTaken = Vec.fill(4)(Reg(Bool())) // at most one of them
     val target       = Reg(UInt(32 bits))       // where that one goes
     val stackPointer = Reg(UInt(c.stackBits bits))
+    val stackTop     = Reg(UInt(32 bits))
+    val history      = Reg(UInt(BranchHistory.BITS bits))
   }
 
   // Each slot has its own table, so that all four can be looked up in the same cycle.
   val tables = Seq.tabulate(4) { slot =>
-    val table = new BranchTable(c.predictorEntries / 4, indexLow = 4)
+    val table = new BranchTable(c.predictorEntries / 4, indexLow = 4, tellsHit = true)
     table.io.pc := fetch1.slotPcs(slot)
     // Learning is not urgent, so a register here keeps it out of the slow paths.
     table.io.outcome.valid   := RegNext(io.outcome.valid && io.outcome.pc(3 downto 2) === slot, init = False)
@@ -124,12 +127,36 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
     table
   }
 
+  // How the program got to `fetch1.pc`. Like the return stack's pointer it follows the guesses, and is
+  // put right after a wrong one.
+  val history = RegInit(U(0, BranchHistory.BITS bits))
+
+  /** For each slot: does a branch that the table knows jump this time? */
+  val willJump: Seq[Bool] = if (c.historyEntries == 0) tables.map(_.io.taken) else {
+    val learned = RegNext(io.outcomeHistory)
+    tables.zipWithIndex.map { case (table, slot) =>
+      val expert  = new HistoryTables(c.historyEntries / 4)
+      val outcome = table.io.outcome
+      expert.io.block        := fetch1.block
+      expert.io.history      := history
+      expert.io.learn        := outcome.valid
+      expert.io.learnBlock   := outcome.pc(31 downto 4)
+      expert.io.learnTaken   := outcome.taken
+      expert.io.learnHistory := learned.history
+      // A jump needs no entry. But if one of a branch happens to match, it must learn that.
+      expert.io.learnWrong   := learned.wrong && learned.isConditional
+      // The branch table still has to say that there is a branch, and where it goes.
+      table.io.hit && (expert.io.known ? expert.io.taken | table.io.taken)
+    }
+  }
+
   /** Remembers where recent calls will return to; see [[riscv.cpu.ReturnStack]].
     *
     * Its pointer moves as soon as a call or return is predicted, so it is right for the next block.
     * Wrong guesses disturb it. But every instruction carries the pointer from before it, so
-    * whoever finds the mistake can tell what the pointer should be. (An entry that a wrong call has
-    * overwritten is not restored. That is rare, and costs only a wrong guess.)
+    * whoever finds the mistake can tell what the pointer should be. And every instruction carries the
+    * newest entry: a wrong return followed by a wrong call overwrites it, so it is written back.
+    * (Entries below that are not restored. It takes two wrong returns to reach them.)
     */
   val returnStack = new Area {
     val addresses = Mem(UInt(32 bits), c.returnStackDepth)
@@ -147,7 +174,7 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
   }
 
   val prediction = new Area {
-    val jumps    = Vec((0 until 4).map(slot => tables(slot).io.taken && fetch1.firstSlot <= slot))
+    val jumps    = Vec((0 until 4).map(slot => willJump(slot) && fetch1.firstSlot <= slot))
     val first    = OHMasking.first(jumps) // only the first of them happens
     val taken    = jumps.orR
     val isCall   = MuxOH(first, tables.map(_.io.isCall))
@@ -161,7 +188,13 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
     val fire = queue.io.count <= (fetch2.valid ? U(depth - 8) | U(depth - 4))
 
     when(fire) { fetch1.pc := prediction.taken ? prediction.target | fetch1.following(3) }
-    when(io.recover.valid) { fetch1.pc := io.recover.pc }
+    when(fire && prediction.taken) {
+      history := BranchHistory.after(history, MuxOH(prediction.first, fetch1.slotPcs), prediction.target)
+    }
+    when(io.recover.valid) {
+      fetch1.pc := io.recover.pc
+      history   := io.recover.history
+    }
 
     fetch2.valid        := fire && !io.recover.valid
     fetch2.firstSlot    := fetch1.firstSlot
@@ -170,6 +203,8 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
     fetch2.guessedTaken := prediction.first
     fetch2.target       := prediction.target
     fetch2.stackPointer := returnStack.pointer
+    fetch2.stackTop     := returnStack.top
+    fetch2.history      := history
     for (slot <- 0 until 4) {
       fetch2.slotValid(slot) := fetch1.firstSlot <= slot && !prediction.jumps.take(slot).orR
     }
@@ -182,8 +217,8 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
     )
     returnStack.slot         := io.recover.valid ? io.recover.stackPointer | moved
     returnStack.pointer      := returnStack.slot
-    returnStack.push.valid   := io.recover.valid ? io.recover.pushes | (predicted && prediction.isCall)
-    returnStack.push.payload := io.recover.valid ? io.recover.pushAddress | MuxOH(prediction.first, fetch1.following)
+    returnStack.push.valid   := io.recover.valid ? io.recover.writesStack | (predicted && prediction.isCall)
+    returnStack.push.payload := io.recover.valid ? io.recover.stackTop | MuxOH(prediction.first, fetch1.following)
   }
 
   // Fetch 2: leave out the unwanted slots at the start, so the first one pushed is always valid.
@@ -195,6 +230,8 @@ class WideFetchUnit(resetVector: BigInt, c: OooConfig) extends Component {
     arrived(slot).guessedNext  := fetch2.guessedTaken(slot) ? fetch2.target | fetch2.following(slot)
     arrived(slot).guessedTaken := fetch2.guessedTaken(slot)
     arrived(slot).stackPointer := fetch2.stackPointer
+    arrived(slot).stackTop     := fetch2.stackTop
+    arrived(slot).history      := fetch2.history
   }
   // Counting on from the first slot goes round from 3 to 0, but the slots before the first are
   // not valid, so nothing comes in twice.
