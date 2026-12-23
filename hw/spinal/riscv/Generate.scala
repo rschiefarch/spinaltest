@@ -31,10 +31,12 @@ object GenerateVhdl extends App {
 
 /** Writes one version of the chip per folder in build/timing, for scripts/timing.sh. */
 object GenerateTimingVariants extends App {
+  private val fiveStage = HardwareConfig.soc.copy(pipeline = FiveStage)
+
   val variants = Seq(
-    "no-predictor" -> HardwareConfig.soc.copy(predictorEntries = 0, returnStackDepth = 0),
-    "table"        -> HardwareConfig.soc.copy(returnStackDepth = 0),
-    "table-stack"  -> HardwareConfig.soc,
+    "no-predictor" -> fiveStage.copy(predictorEntries = 0, returnStackDepth = 0),
+    "table"        -> fiveStage.copy(returnStackDepth = 0),
+    "table-stack"  -> fiveStage,
     "seven-stage"  -> HardwareConfig.soc.copy(pipeline = SevenStage),
     "dual-issue"   -> HardwareConfig.soc.copy(pipeline = DualIssue)
   )

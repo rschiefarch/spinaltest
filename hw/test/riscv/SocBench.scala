@@ -8,7 +8,7 @@ object SocBench {
   val ramBytes     = 16 * 1024
   val clocksPerBit = 8 // a fast UART keeps simulations short
 
-  private val base = SocConfig(clocksPerBit, ramBytes)
+  private val base = SocConfig(clocksPerBit, ramBytes, pipeline = FiveStage)
 
   val fiveStageNoPredictor   = new SocBench("5-stage, no predictor", base.copy(predictorEntries = 0))
   val fiveStageNoReturnStack = new SocBench("5-stage, table only", base.copy(returnStackDepth = 0))
