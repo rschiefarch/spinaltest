@@ -160,7 +160,8 @@ class Renamer(c: OooConfig) extends Component {
       }
     }
     committedRead    := committedRead + CountOne(frees)
-    oldestCheckpoint := oldestCheckpoint + CountOne(io.commit.map(i => i.valid && i.usesCheckpoint))
+    val freesCheckpoints = CountOne(io.commit.map(i => i.valid && i.usesCheckpoint))
+    oldestCheckpoint := (oldestCheckpoint + freesCheckpoints).resized // with very few checkpoints, the count is wider
   }
 
   // Last, so that it wins over renaming. What commits in the same cycle is older than the wrong

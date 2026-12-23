@@ -74,7 +74,7 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
   val registers    = new PhysicalRegisterFile(config, 2 * (INTEGER_PORTS + 2) + 1 + OooConfig.WIDTH, INTEGER_PORTS + 3)
   val longUnit     = new LongLatencyUnit(config)
   val loadStore    = new LoadStoreUnit(config)
-  val rob          = new ReorderBuffer(config, completions = INTEGER_PORTS + 4)
+  val rob          = new ReorderBuffer(config, completionPorts = INTEGER_PORTS + 4)
 
   // ------------------------------------------------------------------
   // Recovery: the one place that decides what is thrown away
@@ -456,9 +456,11 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
       default -> (address(1 downto 0) =/= 0)
     )
     val trapped = complete(INTEGER_PORTS + 1, execute.alive && misaligned, execute.tag)
-    trapped.payload.exception      := True
-    trapped.payload.exceptionCode  := execute.op.isStore ? U(Cause.STORE_MISALIGNED, 4 bits) | U(Cause.LOAD_MISALIGNED, 4 bits)
-    trapped.payload.exceptionValue := address.asBits
+    when(misaligned) {
+      trapped.payload.exception      := True
+      trapped.payload.exceptionCode  := execute.op.isStore ? U(Cause.STORE_MISALIGNED, 4 bits) | U(Cause.LOAD_MISALIGNED, 4 bits)
+      trapped.payload.exceptionValue := address.asBits
+    }
 
     val output = loadStore.io.execute
     output.valid              := execute.alive && !misaligned
