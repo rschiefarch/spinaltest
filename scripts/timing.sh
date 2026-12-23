@@ -6,7 +6,7 @@
 #   sbt "runMain riscv.GenerateTimingVariants" && scripts/timing.sh
 #
 # To build only some versions, name them: scripts/timing.sh seven-stage
-# For a larger ECP5: DEVICE=85k scripts/timing.sh half-out-of-order
+# For a larger ECP5: DEVICE=85k scripts/timing.sh small-out-of-order
 # Needs yosys and nextpnr-ecp5. Logs, with the slowest paths, stay in build/timing.
 set -euo pipefail
 cd "$(dirname "$0")/../build/timing"
