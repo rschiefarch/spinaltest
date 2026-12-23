@@ -213,3 +213,21 @@ between instructions, before the oldest unfinished one (so the buffer must not b
 high. What was noticed is forgotten when a CSR write, trap or MRET changes whether interrupts are on.
 `minstret` as seen by a CSR read counts exactly the instructions before it. Nothing commits in the cycle in which
 `flush` is valid.
+
+## Would a second memory port help?
+
+Not built. One load or store can start per cycle, and the data bus takes one access per cycle. A timing model of the core,
+which gives the real cycle counts of all eleven benchmarks to within 6%, was run with one port and with two (2026-12-24):
+
+| Benchmark | Cycles, 1 port | Cycles, 2 ports | Faster |
+|---|---|---|---|
+| Unrolled copy and sum | 790 | 489 | 62% |
+| Insertion sort | 3351 | 3087 | 9% |
+| Recursive quicksort | 9172 | 8800 | 4% |
+| The other eight | | | 0% |
+| **Average (geometric)** | | | **6%** |
+
+It would need a second address port in the load/store unit, a check of two accesses against each other and of both against each
+queue, and a second data bus with an answer for two accesses to the same RAM bank. Two ports to the queues but one bus
+would bring little: the copy stays at 790 cycles. So it is worth it for programs that mostly move memory, and
+not for the others. For those, wrong guesses cost the most: with perfect guesses, CRC-32 would take 4415 cycles, not 15714.

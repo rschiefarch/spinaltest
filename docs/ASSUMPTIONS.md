@@ -31,3 +31,28 @@
 - 2026-12-23: A write to either half of `mcycle` or `minstret` replaces that cycle's count in both halves.
 - 2026-12-24: For the public test suites, version 2 of the architectural tests is used, because later ones do not contain
   the expected results. Tests of optional features that the chip lacks count as not applicable: see `CONFORMANCE.md`.
+- 2026-12-24: The out-of-order core is on a branch of its own and is not the default. The dual-issue core stays the default until
+  the owner decides otherwise.
+- 2026-12-24: "4 wide" means that four instructions are fetched, renamed and finished per cycle. Up to six can start: four
+  integer ones (one of them a branch or jump), one multiplication or division, and one load or store.
+- 2026-12-24: The sizes in `OooConfig` (64 instructions in flight, 96 physical registers, queues of 8 to 32) are
+  usual for a core of this width, not tuned.
+- 2026-12-24: Size and clock speed were not a goal for the out-of-order core. The owner asked for the best design to learn from,
+  on whatever FPGA it needs.
+- 2026-12-24: Loads run before older stores whose addresses are not known yet. One that turns out wrong is done again, and a
+  small table makes that load wait the next time.
+- 2026-12-24: Addresses from 0x10000000 up are devices: read only once, in order, when nothing can cancel the read any more.
+- 2026-12-24: One branch or jump per group of four, one checkpoint each. Two would need a second branch unit to be of much use.
+- 2026-12-24: Every CSR instruction and `MRET` empties the out-of-order core. That is slow (about 10 cycles) but simple, and
+  they are rare. As in the other wide cores, a program that changes its own code needs one after the change.
+- 2026-12-24: The out-of-order core's predictors learn when a branch executes, so also from branches on a wrong path. The branch
+  counts in `BenchmarkTest` include those too.
+- 2026-12-24: The branch history predictor has two tables of 256 entries. Its layout was chosen by trying about 250 on
+  recorded branches of the benchmarks. Plain "gshare" removed 27% of the wrong guesses, and this one about 40%. An
+  entry decides only after it has been right once. Without that rule, branches on random data were guessed worse than before.
+- 2026-12-24: `TrapBench` compares every data bus access in order. For the out-of-order core, whose loads run early on purpose, it
+  compares stores and device accesses that way, and the contents of RAM at the end.
+- 2026-12-24: On the out-of-order core's data bus loads go before stores, but in 8 of every 31 cycles stores go first, so that they
+  are never held up for good. In theory a device that is ready in exactly the opposite rhythm could still starve one.
+- 2026-12-24: The table of loads that must wait has 64 one-bit entries and is cleared every 16384 cycles, as programs change
+  their ways.

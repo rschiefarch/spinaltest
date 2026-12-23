@@ -1,8 +1,8 @@
 # spinaltest: a RISC-V system on a chip in SpinalHDL
 
-A complete small computer to learn SpinalHDL from: a pipelined RV32IM processor in three versions (an easy
-five-stage one, a faster seven-stage one, and one that runs up to two instructions per cycle), with
-interrupts and branch prediction, block RAM, a UART, GPIO and a timer. An assembler and test programs are included, so
+A complete small computer to learn SpinalHDL from: a pipelined RV32IM processor in four versions (an easy
+five-stage one, a faster seven-stage one, one that runs up to two instructions per cycle, and one that runs four, in
+any order), with interrupts and branch prediction, block RAM, a UART, GPIO and a timer. An assembler and test programs are included, so
 no RISC-V compiler is needed.
 
 ```
@@ -56,9 +56,16 @@ warnings during simulation; they are harmless.
 | 11 | `cpu/SevenStageCpu.scala` | Restructuring a pipeline for clock speed |
 | 12 | `cpu/DualRegisterFile.scala` | Two writes per cycle from memories that allow only one |
 | 13 | `cpu/DualIssueCpu.scala` | Superscalar: pairing instructions, two lanes, precise traps inside a pair |
+| 14 | `docs/OUT-OF-ORDER.md`, `cpu/ooo/Types.scala` | Out-of-order execution: the plan, and the rules that all blocks share |
+| 15 | `cpu/ooo/Renamer.scala` | More registers than the program knows of; going back to a checkpoint |
+| 16 | `cpu/ooo/IssueQueue.scala` | Instructions that wait for their operands, and leave oldest first |
+| 17 | `cpu/ooo/ReorderBuffer.scala` | Finishing in program order, whatever order the work was done in |
+| 18 | `cpu/ooo/LoadStoreUnit.scala` | Loads that overtake stores, and are caught when that was wrong |
+| 19 | `cpu/ooo/WideFetchUnit.scala`, `BranchHistory.scala` | Guessing far ahead, and learning from the route taken |
+| 20 | `cpu/ooo/OutOfOrderCpu.scala` | All of it put together |
 
 The chip is built with the dual-issue processor. For another, set `pipeline = SevenStage` or `FiveStage` in
-`SocConfig`. To learn from, start with the five-stage one, as in the table above.
+`SocConfig`, or `pipeline = OutOfOrder()`. To learn from, start with the five-stage one, as in the table above.
 
 Then read the tests in `hw/test/riscv`. `LockstepTest` is the interesting one: it runs random
 programs on the CPU and on a software model, and compares every instruction. `TrapLockstepTest` does the
