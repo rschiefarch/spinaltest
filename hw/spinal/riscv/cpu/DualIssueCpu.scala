@@ -1,0 +1,656 @@
+package riscv.cpu
+
+import spinal.core._
+import spinal.lib._
+
+/** The few facts that decide whether an instruction must wait, and whether it can pair. */
+case class IssueFacts() extends Bundle {
+  val readsRs1, readsRs2 = Bool()
+  val writesRd           = Bool() // false for x0
+  val late               = Bool() // the result is not ready before Writeback
+  val isMemory           = Bool()
+  val isMultiply         = Bool()
+  val isBranchOrJump     = Bool()
+  val alwaysAlone        = Bool() // never part of a pair
+}
+
+object IssueFacts {
+  def apply(instruction: Bits, control: Control): IssueFacts = {
+    val isDivide = control.isMulDiv && instruction(14)
+    val facts    = new IssueFacts()
+    facts.readsRs1       := control.readsRs1
+    facts.readsRs2       := control.readsRs2
+    facts.writesRd       := control.writesRd && instruction(11 downto 7) =/= 0
+    facts.isMemory       := control.isLoad || control.isStore
+    facts.isMultiply     := control.isMulDiv && !instruction(14)
+    facts.late           := control.isLoad || control.isCsr || facts.isMultiply
+    facts.isBranchOrJump := control.isBranch || control.isJal || control.isJalr
+    facts.alwaysAlone    := control.illegal || control.isCsr || control.isEcall || control.isEbreak ||
+      control.isMret || isDivide
+    facts
+  }
+}
+
+/** An in-order RV32IM processor that can start two instructions per cycle.
+  *
+  * Read [[SevenStageCpu]] first. Two things are different. There is one more stage:
+  *
+  * {{{
+  *   Fetch 1 -> Fetch 2 -> [queue] -> Decode -> Issue -> Execute -> Memory 1 -> Memory 2 -> Writeback
+  * }}}
+  *
+  * Choosing which instructions may go is slow, so it has a stage of its own, Issue, which
+  * works on instructions that are already decoded. A wrong branch guess costs five cycles.
+  *
+  * And from Execute on, each stage holds a group of one or two neighbouring instructions,
+  * in two lanes:
+  *
+  * {{{
+  *   lane 0: the older of a pair. Arithmetic, load, store, multiply, branch or jump.
+  *   lane 1: the younger of a pair, or an instruction on its own. Anything.
+  * }}}
+  *
+  * So if a stage holds anything at all, lane 1 is in use; lane 0 may be empty.
+  *
+  * Issue forms a pair when all of this is true:
+  *
+  *  - Both instructions have been decoded, and neither waits for a late result.
+  *  - The second does not read what the first writes, and they write different registers.
+  *  - They do not both need the memory port, the multiplier or the branch unit.
+  *  - Neither is a division, CSR access, or anything else that is best left alone.
+  *
+  * Traps stay precise. One in lane 0 also cancels lane 1, which is younger. After one in
+  * lane 1, lane 0 still finishes. In the same way, a branch in lane 0 cancels lane 1 if the
+  * guess was wrong, because then its partner came from the wrong place.
+  */
+class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnStackDepth: Int = 8)
+    extends Core(fetchWords = 2, retireWidth = 2) {
+
+  private val LANES = 0 until 2
+
+  // ------------------------------------------------------------------
+  // Pipeline registers
+  // ------------------------------------------------------------------
+
+  case class Decoded() extends Bundle {
+    val fetched = FetchedInstruction()
+    val control = Control()
+    val facts   = IssueFacts()
+  }
+
+  /** The two oldest instructions that have not started yet. The second is only valid
+    * together with the first.
+    */
+  val waiting = new Area {
+    val valid = Vec.fill(2)(RegInit(False))
+    val slots = Vec.fill(2)(Reg(Decoded()))
+  }
+
+  /** Where Execute finds an operand. Exactly one bit is set. */
+  case class ForwardPlan() extends Bundle {
+    val fromDecode                  = Bool()
+    val memory1, memory2, writeback = Vec.fill(2)(Bool()) // by lane
+
+    def useDecode(): Unit = {
+      fromDecode := True
+      (memory1 ++ memory2 ++ writeback).foreach(_ := False)
+    }
+  }
+
+  /** All that Execute needs to know about one instruction. */
+  case class Issued() extends Bundle {
+    val pc          = UInt(32 bits)
+    val instruction = Bits(32 bits)
+    val guessedNext = UInt(32 bits)
+    val control     = Control()
+    val writesRd    = Bool() // already false for x0
+    val late        = Bool() // the result is not ready before Writeback
+    val a, b        = Bits(32 bits) // what the ALU works on
+    val rs2         = Bits(32 bits) // for stores, branches and multiplication. For JALR it holds rs1.
+    val planA, planB, planRs2 = ForwardPlan()
+
+    def rd: UInt         = instruction(11 downto 7).asUInt
+    def funct3: Bits     = instruction(14 downto 12)
+    def isMemory: Bool   = control.isLoad || control.isStore
+    def isMultiply: Bool = control.isMulDiv && !funct3(2)
+    def isDivide: Bool   = control.isMulDiv && funct3(2)
+  }
+
+  val execute = new Area {
+    val valid         = Vec.fill(2)(RegInit(False))
+    val lanes         = Vec.fill(2)(Reg(Issued()))
+    val afterDataWait = RegInit(False) // for performance counting only
+  }
+
+  val memory1 = new Area {
+    val valid = Vec.fill(2)(RegInit(False))
+
+    class Lane extends Area {
+      val pc               = Reg(UInt(32 bits))
+      val instruction      = Reg(Bits(32 bits))
+      val writesRd, late   = Reg(Bool())
+      val isLoad, isStore  = Reg(Bool())
+      val isMultiply       = Reg(Bool())
+      val misalignedAccess = Reg(Bool())
+      val result           = Reg(Bits(32 bits)) // or the address of a load or store
+      def rd: UInt         = instruction(11 downto 7).asUInt
+    }
+    val lanes = Seq.fill(2)(new Lane)
+
+    // Units that the lanes share. A pair never contains two instructions for the same one.
+    val memoryInLane1    = Reg(Bool())
+    val memoryFunct3     = Reg(Bits(3 bits))
+    val storeData        = Reg(Bits(32 bits))
+    val factorA, factorB = Reg(SInt(33 bits))
+    val multiplyLow      = Reg(Bool())
+
+    // The branch unit is shared too. When the group has no branch, it still checks that
+    // Fetch went on to the instruction after lane 1.
+    val branchInLane0    = Reg(Bool())
+    val isBranchOrJump   = Reg(Bool())
+    val isCall, isReturn = Reg(Bool())
+    val branchPc         = Reg(UInt(32 bits))
+    val taken            = Reg(Bool())
+    val target           = Reg(UInt(32 bits))
+    val following        = Reg(UInt(32 bits))
+    val guessedNext      = Reg(UInt(32 bits))
+
+    // Only lane 1 can do these.
+    val isCsr, csrIsWrite = Reg(Bool())
+    val isMret            = Reg(Bool())
+    val exception         = Reg(Bool()) // other than a misaligned load or store
+    val exceptionCode     = Reg(UInt(4 bits))
+    val exceptionValue    = Reg(Bits(32 bits))
+
+    val interrupted     = Reg(Bool()) // applies to the group as a whole
+    val afterDataWait   = RegInit(False)
+    val afterDivideWait = RegInit(False)
+  }
+
+  val memory2 = new Area {
+    val valid = Vec.fill(2)(RegInit(False))
+
+    class Lane extends Area {
+      val pc                 = Reg(UInt(32 bits))
+      val instruction        = Reg(Bits(32 bits))
+      val writesRd           = Reg(Bool())
+      val isLoad, isMultiply = Reg(Bool())
+      val result             = Reg(Bits(32 bits))
+      def rd: UInt           = instruction(11 downto 7).asUInt
+    }
+    val lanes = Seq.fill(2)(new Lane)
+
+    val byteOffset   = Reg(UInt(2 bits))
+    val memoryFunct3 = Reg(Bits(3 bits))
+    val product      = Reg(SInt(66 bits))
+    val multiplyLow  = Reg(Bool())
+  }
+
+  val writeback = new Area {
+    val valid = Vec.fill(2)(RegInit(False))
+
+    class Lane extends Area {
+      val pc          = Reg(UInt(32 bits))
+      val instruction = Reg(Bits(32 bits))
+      val writesRd    = Reg(Bool())
+      val value       = Reg(Bits(32 bits))
+      def rd: UInt    = instruction(11 downto 7).asUInt
+    }
+    val lanes = Seq.fill(2)(new Lane)
+  }
+
+  // ------------------------------------------------------------------
+  // Writeback
+  // ------------------------------------------------------------------
+  val registers = new DualRegisterFile
+
+  for (l <- LANES) {
+    val lane   = writeback.lanes(l)
+    val writes = writeback.valid(l) && lane.writesRd
+    registers.io.writes(l).valid := writes
+    registers.io.writes(l).rd    := lane.rd
+    registers.io.writes(l).value := lane.value
+
+    io.trace(l).valid       := writeback.valid(l)
+    io.trace(l).pc          := lane.pc
+    io.trace(l).instruction := lane.instruction
+    io.trace(l).writesRd    := writes
+    io.trace(l).rd          := lane.rd
+    io.trace(l).value       := lane.value
+  }
+
+  // ------------------------------------------------------------------
+  // Memory 2: load data arrives. This stage never has to wait.
+  // ------------------------------------------------------------------
+  val memory2Logic = new Area {
+    val loaded     = LoadAlignment(io.dBus.readData, memory2.byteOffset, memory2.memoryFunct3)
+    val multiplied = memory2.multiplyLow ? memory2.product(31 downto 0).asBits | memory2.product(63 downto 32).asBits
+
+    for (l <- LANES) {
+      val from = memory2.lanes(l)
+      val to   = writeback.lanes(l)
+      writeback.valid(l) := memory2.valid(l)
+      to.pc              := from.pc
+      to.instruction     := from.instruction
+      to.writesRd        := from.writesRd
+      to.value           := from.isLoad ? loaded | (from.isMultiply ? multiplied | from.result)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Memory 1: everything that has an effect outside the pipeline.
+  // ------------------------------------------------------------------
+  val memory1Logic = new Area {
+    val older   = memory1.lanes(0)
+    val younger = memory1.lanes(1)
+
+    // ---- Was the guess right? ----
+    val next         = memory1.taken ? memory1.target | memory1.following
+    val mispredicted = next =/= memory1.guessedNext
+    val cancelLane1  = memory1.branchInLane0 && mispredicted
+
+    // ---- Traps: before the whole group, or only before lane 1 ----
+    val misalignedTarget = memory1.taken && memory1.target(1)
+    val trapInLane0      = memory1.valid(0) && (older.misalignedAccess || (memory1.branchInLane0 && misalignedTarget))
+    val trapInLane1      = memory1.exception || younger.misalignedAccess || (!memory1.branchInLane0 && misalignedTarget)
+    val trapBeforeGroup  = memory1.interrupted || trapInLane0
+    val trap             = trapBeforeGroup || (trapInLane1 && !cancelLane1)
+
+    // ---- Data bus ----
+    val address = (memory1.memoryInLane1 ? younger.result | older.result).asUInt
+    io.dBus.cmd.valid :=
+      (memory1.valid(0) && (older.isLoad || older.isStore) && !trapBeforeGroup) ||
+        (memory1.valid(1) && (younger.isLoad || younger.isStore) && !trapBeforeGroup && !trapInLane1 && !cancelLane1)
+    io.dBus.cmd.address := address
+    io.dBus.cmd.write   := memory1.memoryInLane1 ? younger.isStore | older.isStore
+    io.dBus.cmd.data    := StoreAlignment.data(memory1.storeData, memory1.memoryFunct3)
+    io.dBus.cmd.mask    := StoreAlignment.mask(address(1 downto 0), memory1.memoryFunct3)
+
+    val stall     = io.dBus.cmd.valid && !io.dBus.cmd.ready
+    val fire      = memory1.valid(1) && !stall
+    val completes = Vec(
+      fire && memory1.valid(0) && !trapBeforeGroup,
+      fire && !trapBeforeGroup && !trapInLane1 && !cancelLane1
+    )
+    val retired   = completes(0).asUInt +^ completes(1).asUInt
+
+    // ---- CSRs ----
+    val csr = new CsrFile
+    csr.io.address           := younger.instruction(31 downto 20).asUInt
+    csr.io.timerInterrupt    := io.timerInterrupt
+    csr.io.externalInterrupt := io.externalInterrupt
+    csr.io.write.valid       := completes(1) && memory1.csrIsWrite
+    csr.io.write.payload     := CsrOperation(
+      younger.instruction,
+      old = csr.io.readData,
+      rs1 = memory1.factorA(31 downto 0).asBits // lane 1's rs1: a CSR access has no partner
+    )
+    csr.io.mret           := completes(1) && memory1.isMret
+    csr.io.retired        := retired
+    csr.io.trap.valid     := fire && trap
+    csr.io.trap.interrupt := memory1.interrupted
+    csr.io.trap.pc        := (trapBeforeGroup && memory1.valid(0)) ? older.pc | younger.pc
+    csr.io.trap.code      := Cause.FETCH_MISALIGNED
+    csr.io.trap.value     := memory1.target.asBits
+    // Lane 0 is older, so its trap comes first. At most one of these applies to it.
+    when(memory1.exception && !trapInLane0) {
+      csr.io.trap.code  := memory1.exceptionCode
+      csr.io.trap.value := memory1.exceptionValue
+    }
+    for ((lane, trapsHere) <- Seq(
+        younger -> (younger.misalignedAccess && !trapInLane0),
+        older   -> (older.misalignedAccess && memory1.valid(0))
+      )) {
+      when(trapsHere) {
+        csr.io.trap.code  := lane.isLoad ? U(Cause.LOAD_MISALIGNED, 4 bits) | U(Cause.STORE_MISALIGNED, 4 bits)
+        csr.io.trap.value := lane.result
+      }
+    }
+    when(memory1.interrupted) {
+      csr.io.trap.code  := csr.io.interrupt.payload
+      csr.io.trap.value := 0
+    }
+
+    // ---- Where does the program go next? ----
+    val redirect = Flow(UInt(32 bits))
+    redirect.valid   := fire && (trap || memory1.isMret || memory1.csrIsWrite || mispredicted)
+    redirect.payload := trap ? csr.io.trapVector | (memory1.isMret ? csr.io.returnPc | next)
+
+    val outcome = Flow(BranchOutcome())
+    outcome.valid     := memory1.isBranchOrJump && (memory1.branchInLane0 ? completes(0) | completes(1))
+    outcome.pc        := memory1.branchPc
+    outcome.following := memory1.following
+    outcome.target    := memory1.target
+    outcome.taken     := memory1.taken
+    outcome.isCall    := memory1.isCall
+    outcome.isReturn  := memory1.isReturn
+
+    // ---- Hand over to Memory 2 ----
+    for (l <- LANES) {
+      val from = memory1.lanes(l)
+      val to   = memory2.lanes(l)
+      memory2.valid(l) := completes(l)
+      to.pc            := from.pc
+      to.instruction   := from.instruction
+      to.writesRd      := from.writesRd
+      to.isLoad        := from.isLoad
+      to.isMultiply    := from.isMultiply
+      to.result        := from.result
+    }
+    when(memory1.isCsr) { memory2.lanes(1).result := csr.io.readData }
+    memory2.byteOffset   := address(1 downto 0)
+    memory2.memoryFunct3 := memory1.memoryFunct3
+    memory2.product      := memory1.factorA * memory1.factorB
+    memory2.multiplyLow  := memory1.multiplyLow
+
+    io.events.completed    := retired
+    io.events.busWait      := stall
+    io.events.mulDivWait   := !memory1.valid(1) && memory1.afterDivideWait
+    io.events.dataWait     := !memory1.valid(1) && memory1.afterDataWait
+    io.events.branch       := outcome.valid
+    io.events.mispredicted := outcome.valid && mispredicted
+  }
+
+  // ------------------------------------------------------------------
+  // Execute: calculate, and store the results for Memory 1.
+  // ------------------------------------------------------------------
+  val executeLogic = new Area {
+    val redirected = memory1Logic.redirect.valid
+
+    /** With exactly one bit set, a mux is just an AND per source and one wide OR. */
+    def follow(plan: ForwardPlan, fromDecode: Bits): Bits = {
+      val sources = (plan.fromDecode -> fromDecode) +: LANES.flatMap(l =>
+        Seq(
+          plan.memory1(l)   -> memory1.lanes(l).result,
+          plan.memory2(l)   -> memory2.lanes(l).result,
+          plan.writeback(l) -> writeback.lanes(l).value
+        )
+      )
+      sources.map { case (chosen, value) => value.andMask(chosen) }.reduceBalancedTree(_ | _)
+    }
+
+    class Lane(l: Int) extends Area {
+      val in      = execute.lanes(l)
+      val valid   = execute.valid(l)
+      val control = in.control
+      val a       = follow(in.planA, in.a)
+      val b       = follow(in.planB, in.b)
+      val rs2     = follow(in.planRs2, in.rs2)
+
+      val alu = new Alu
+      alu.io.op := control.aluOp
+      alu.io.a  := a
+      alu.io.b  := b
+
+      val offset     = a(1 downto 0).asUInt + b(1 downto 0).asUInt // all that alignment depends on
+      val misaligned = in.funct3(1 downto 0).mux(
+        B"00"   -> False,
+        B"01"   -> offset(0),
+        default -> (offset =/= 0)
+      )
+
+      val isJump = control.isJal || control.isJalr
+      // Compare in both lanes and choose afterwards: that is faster than the other way round.
+      val taken  = isJump || (control.isBranch && BranchCondition(in.funct3, a, rs2))
+    }
+    val lanes   = LANES.map(new Lane(_))
+    val older   = lanes(0)
+    val younger = lanes(1)
+
+    // ---- Which lane uses the shared units? ----
+    val control       = younger.control
+    val memoryLane    = (older.valid && older.in.isMemory) ? U(0, 1 bits) | U(1, 1 bits)
+    val multiplyLane  = (older.valid && older.in.isMultiply) ? U(0, 1 bits) | U(1, 1 bits)
+    val branchInLane0 = older.valid && (older.control.isBranch || older.isJump)
+    def pick[T <: Data](lane: UInt, value: Lane => T): T = lane.asBool ? value(younger) | value(older)
+
+    // ---- Branch unit ----
+    val branch = new Area {
+      private def ofBranch[T <: Data](value: Lane => T): T = branchInLane0 ? value(older) | value(younger)
+      val pc          = ofBranch(_.in.pc)
+      val jalrBase    = ofBranch(_.rs2)
+      val instruction = ofBranch(_.in.instruction)
+      val control     = ofBranch(_.control)
+      val taken       = ofBranch(_.taken)
+      val following   = pc + 4
+      val guessedNext = ofBranch(_.in.guessedNext)
+
+      val isJump   = control.isJal || control.isJalr
+      val rd       = instruction(11 downto 7).asUInt
+      val rs1Index = instruction(19 downto 15).asUInt
+      val sum      = (control.isJalr ? jalrBase.asUInt | pc) + control.immediate.asUInt
+      val target   = sum(31 downto 1) @@ U"0" // JALR clears bit 0
+    }
+
+    // ---- Lane 1: exceptions other than misaligned loads and stores ----
+    val csrIsWrite     = control.isCsr && CsrOperation.isWrite(younger.in.instruction)
+    val csrAddress     = younger.in.instruction(31 downto 20).asUInt
+    val illegalCsr     = control.isCsr && (!Csr.exists(csrAddress) || (csrIsWrite && Csr.isReadOnly(csrAddress)))
+    val illegal        = control.illegal || illegalCsr
+    val exceptionCode  = U(Cause.ILLEGAL, 4 bits)
+    val exceptionValue = CombInit(younger.in.instruction)
+    when(control.isEcall) { exceptionCode := Cause.ECALL_M; exceptionValue := 0 }
+    when(control.isEbreak) { exceptionCode := Cause.BREAKPOINT; exceptionValue := younger.in.pc.asBits }
+
+    // ---- Lane 1: division, which makes the pipeline wait here ----
+    val divider    = new MulDiv(withMultiplier = false)
+    val isDivide   = younger.valid && younger.in.isDivide
+    val divideWait = isDivide && !divider.io.rsp.valid
+    val stall      = memory1Logic.stall || divideWait
+    // Start only once the older instructions in Memory 1 can no longer discard this one.
+    divider.io.cmd.valid  := isDivide && !memory1Logic.stall && !redirected
+    divider.io.cmd.funct3 := younger.in.funct3
+    divider.io.cmd.a      := younger.a
+    divider.io.cmd.b      := younger.rs2
+    divider.io.rsp.ready  := !memory1Logic.stall
+
+    // ---- Hand over to Memory 1 ----
+    when(!memory1Logic.stall) {
+      for (l <- LANES) {
+        val from = lanes(l)
+        val to   = memory1.lanes(l)
+        memory1.valid(l)    := from.valid && !divideWait && !redirected
+        to.pc               := from.in.pc
+        to.instruction      := from.in.instruction
+        to.writesRd         := from.in.writesRd
+        to.late             := from.in.late
+        to.isLoad           := from.control.isLoad
+        to.isStore          := from.control.isStore
+        to.isMultiply       := from.in.isMultiply
+        to.misalignedAccess := from.in.isMemory && from.misaligned
+        to.result           := from.alu.io.result
+      }
+      when(younger.in.isDivide) { memory1.lanes(1).result := divider.io.rsp.payload }
+
+      memory1.memoryInLane1 := memoryLane.asBool
+      memory1.memoryFunct3  := pick(memoryLane, _.in.funct3)
+      memory1.storeData     := pick(memoryLane, _.rs2)
+
+      val multiplyFunct3 = pick(multiplyLane, _.in.funct3)
+      val factorA        = pick(multiplyLane, _.a)
+      val factorB        = pick(multiplyLane, _.rs2)
+      memory1.factorA     := ((factorA.msb && (multiplyFunct3 === 1 || multiplyFunct3 === 2)) ## factorA).asSInt
+      memory1.factorB     := ((factorB.msb && multiplyFunct3 === 1) ## factorB).asSInt
+      memory1.multiplyLow := multiplyFunct3 === 0
+
+      memory1.branchInLane0  := branchInLane0
+      memory1.isBranchOrJump := branch.control.isBranch || branch.isJump
+      memory1.isCall         := branch.isJump && Link.isLink(branch.rd)
+      memory1.isReturn       := branch.control.isJalr && Link.isLink(branch.rs1Index) && branch.rs1Index =/= branch.rd
+      memory1.branchPc       := branch.pc
+      memory1.taken          := branch.taken
+      memory1.target         := branch.target
+      memory1.following      := branch.following
+      memory1.guessedNext    := branch.guessedNext
+
+      memory1.isCsr          := control.isCsr
+      memory1.csrIsWrite     := csrIsWrite
+      memory1.isMret         := control.isMret
+      memory1.exception      := illegal || control.isEcall || control.isEbreak
+      memory1.exceptionCode  := exceptionCode
+      memory1.exceptionValue := exceptionValue
+      memory1.interrupted    := memory1Logic.csr.io.interrupt.valid
+
+      memory1.afterDataWait   := execute.afterDataWait && !redirected
+      memory1.afterDivideWait := divideWait && !redirected
+    }
+
+    // While waiting, take in the forwarded values: their source will move on.
+    when(stall) {
+      for (lane <- lanes) {
+        lane.in.a   := lane.a
+        lane.in.b   := lane.b
+        lane.in.rs2 := lane.rs2
+        for (plan <- Seq(lane.in.planA, lane.in.planB, lane.in.planRs2)) plan.useDecode()
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Issue: check both waiting instructions, and decide whether they can go together.
+  // ------------------------------------------------------------------
+  val issueLogic = new Area {
+    class Candidate(position: Int) extends Area {
+      val valid   = waiting.valid(position)
+      val head    = waiting.slots(position).fetched
+      val control = waiting.slots(position).control
+      val facts   = waiting.slots(position).facts
+
+      class Source(readPort: Int, val index: UInt) extends Area {
+        private def writers(valid: Vec[Bool], lanes: Int => (Bool, UInt)): Vec[Bool] = Vec(LANES.map { l =>
+          val (writesRd, rd) = lanes(l)
+          valid(l) && writesRd && rd === index
+        })
+        // A pair never writes the same register twice, so at most one lane matches.
+        val inExecute = writers(execute.valid, l => (execute.lanes(l).writesRd, execute.lanes(l).rd))
+        val inMemory1 = writers(memory1.valid, l => (memory1.lanes(l).writesRd, memory1.lanes(l).rd))
+        val inMemory2 = writers(memory2.valid, l => (memory2.lanes(l).writesRd, memory2.lanes(l).rd))
+
+        // In the next cycle, each older instruction is one stage further on.
+        // Only the newest one that writes our register counts.
+        val plan = ForwardPlan()
+        for (l <- LANES) {
+          plan.memory1(l)   := inExecute(l)
+          plan.memory2(l)   := inMemory1(l) && !inExecute.orR
+          plan.writeback(l) := inMemory2(l) && !inMemory1.orR && !inExecute.orR
+        }
+        plan.fromDecode := !inExecute.orR && !inMemory1.orR && !inMemory2.orR
+
+        val mustWait = LANES.map(l => inExecute(l) && execute.lanes(l).late).reduce(_ || _) ||
+          (!inExecute.orR && LANES.map(l => inMemory1(l) && memory1.lanes(l).late).reduce(_ || _))
+
+        registers.io.index(readPort) := index
+        val value = registers.io.value(readPort)
+      }
+      val rs1 = new Source(2 * position, head.instruction(19 downto 15).asUInt)
+      val rs2 = new Source(2 * position + 1, head.instruction(24 downto 20).asUInt)
+
+      val dataWait = (facts.readsRs1 && rs1.mustWait) || (facts.readsRs2 && rs2.mustWait)
+
+      val issued = Issued()
+      issued.pc          := head.pc
+      issued.instruction := head.instruction
+      issued.guessedNext := head.guessedNext
+      issued.control     := control
+      issued.writesRd    := facts.writesRd
+      issued.late        := facts.late
+      issued.a           := rs1.value
+      issued.planA       := rs1.plan
+      when(control.operandA =/= OperandA.RS1) {
+        issued.a := (control.operandA === OperandA.PC) ? head.pc.asBits | B(0, 32 bits)
+        issued.planA.useDecode()
+      }
+      issued.b     := rs2.value
+      issued.planB := rs2.plan
+      when(control.useImm) {
+        issued.b := control.immediate
+        issued.planB.useDecode()
+      }
+      issued.rs2     := rs2.value
+      issued.planRs2 := rs2.plan
+
+      // The result of a jump is its return address, so let the ALU calculate pc + 4. That
+      // leaves no room for the rs1 of a JALR, which travels in the unused place of rs2.
+      when(control.isJal || control.isJalr) {
+        issued.a := head.pc.asBits
+        issued.b := 4
+        issued.planA.useDecode()
+        issued.planB.useDecode()
+        issued.rs2     := rs1.value
+        issued.planRs2 := rs1.plan
+      }
+    }
+    val first  = new Candidate(0)
+    val second = new Candidate(1)
+
+    val pairing = new Area {
+      val sameUnit  = (first.facts.isMemory && second.facts.isMemory) ||
+        (first.facts.isMultiply && second.facts.isMultiply) ||
+        (first.facts.isBranchOrJump && second.facts.isBranchOrJump)
+      // Fetch can in principle guess that an ordinary instruction jumps, if the program has
+      // changed itself. The branch unit notices, but it can check only one of the two.
+      val strayGuess = first.facts.isBranchOrJump ? second.head.guessedTaken | first.head.guessedTaken
+      val dependent  = first.facts.writesRd && (
+        (second.facts.readsRs1 && second.rs1.index === first.issued.rd) ||
+          (second.facts.readsRs2 && second.rs2.index === first.issued.rd) ||
+          (second.facts.writesRd && second.issued.rd === first.issued.rd)
+      )
+      val allowed    = second.valid && !second.dataWait && !first.facts.alwaysAlone && !second.facts.alwaysAlone &&
+        !sameUnit && !dependent && !strayGuess
+    }
+
+    val ready = first.valid && !first.dataWait
+    val go    = ready && !executeLogic.stall
+    val goes  = Vec(go, go && pairing.allowed) // which of the two leave in this cycle
+
+    when(!executeLogic.stall) {
+      execute.valid(0)      := ready && pairing.allowed
+      execute.valid(1)      := ready
+      execute.lanes(0)      := first.issued
+      execute.lanes(1)      := pairing.allowed ? second.issued | first.issued
+      execute.afterDataWait := first.valid && first.dataWait
+    }
+    when(memory1Logic.redirect.valid) {
+      execute.valid.foreach(_ := False)
+      execute.afterDataWait := False
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Decode: keep the two waiting places filled from the queue.
+  // ------------------------------------------------------------------
+  val fetchUnit = new FetchUnit(resetVector, predictorEntries, returnStackDepth)
+  io.iBus <> fetchUnit.io.iBus
+  fetchUnit.io.redirect << memory1Logic.redirect
+  fetchUnit.io.outcome << memory1Logic.outcome
+
+  val decodeLogic = new Area {
+    val decoded = Vec(fetchUnit.io.heads.map { head =>
+      val decoder = new Decoder
+      decoder.io.instruction := head.instruction
+      val result = Decoded()
+      result.fetched := head.payload
+      result.control := decoder.io.control
+      result.facts   := IssueFacts(head.instruction, decoder.io.control)
+      result
+    })
+    val available = Vec(fetchUnit.io.heads.map(_.valid))
+
+    val stays0 = waiting.valid(0) && !issueLogic.goes(0)
+    val stays1 = waiting.valid(1) && !issueLogic.goes(1)
+
+    fetchUnit.io.popCount := 0
+    when(!stays0 && !stays1) { // both places are free
+      waiting.valid         := available
+      waiting.slots         := decoded
+      fetchUnit.io.popCount := available(0).asUInt +^ available(1).asUInt
+    } elsewhen (!(stays0 && stays1)) { // one instruction stays, or moves up to the first place
+      when(!stays0) { waiting.slots(0) := waiting.slots(1) }
+      waiting.valid(0)      := True
+      waiting.valid(1)      := available(0)
+      waiting.slots(1)      := decoded(0)
+      fetchUnit.io.popCount := available(0).asUInt.resized
+    }
+    when(memory1Logic.redirect.valid) { waiting.valid.foreach(_ := False) }
+  }
+}

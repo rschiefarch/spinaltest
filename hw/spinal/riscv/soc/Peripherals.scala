@@ -17,13 +17,14 @@ class BusDecoder(mappings: Seq[SizeMapping]) extends Component {
   private val answering = RegNextWhen(hits, io.master.cmd.fire)
 
   io.master.cmd.ready := True
-  io.master.readData  := 0
-  for (((device, hit), wasHit) <- io.devices.zip(hits).zip(answering)) {
+  for ((device, hit) <- io.devices.zip(hits)) {
     device.cmd.valid   := io.master.cmd.valid && hit
     device.cmd.payload := io.master.cmd.payload
     when(hit) { io.master.cmd.ready := device.cmd.ready }
-    when(wasHit) { io.master.readData := device.readData }
   }
+  // At most one device answers, so an AND per device and one OR is enough. That is
+  // faster than a chain of `when`s, which would have to respect an order.
+  io.master.readData := io.devices.zip(answering).map { case (d, wasHit) => d.readData.andMask(wasHit) }.reduce(_ | _)
 }
 
 /** Dual-port block RAM: one port fetches instructions, the other serves data.

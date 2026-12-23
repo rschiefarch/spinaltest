@@ -14,9 +14,10 @@ object SocBench {
   val fiveStageNoReturnStack = new SocBench("5-stage, table only", base.copy(returnStackDepth = 0))
   val fiveStage              = new SocBench("5-stage", base)
   val sevenStage             = new SocBench("7-stage", base.copy(pipeline = SevenStage))
+  val dualIssue              = new SocBench("dual-issue", base.copy(pipeline = DualIssue))
 
   /** The versions that every test runs on. */
-  val cores = Seq(fiveStage, sevenStage)
+  val cores = Seq(fiveStage, sevenStage, dualIssue)
 
   /** `simPublic` lets a test see signals inside the design. */
   class ObservableSoc(config: SocConfig) extends Soc(config) {

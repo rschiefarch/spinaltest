@@ -165,7 +165,7 @@ class SevenStageCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnS
       rs1 = memory1.a
     )
     csr.io.mret           := completes && memory1.isMret
-    csr.io.retired        := completes
+    csr.io.retired        := completes.asUInt.resized
     csr.io.trap.valid     := fire && trap
     csr.io.trap.interrupt := memory1.interrupted
     csr.io.trap.code      := memory1.interrupted ? csr.io.interrupt.payload |
