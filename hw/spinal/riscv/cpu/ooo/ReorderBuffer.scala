@@ -114,7 +114,7 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
     */
   private val banks = Seq.fill(WIDTH)(Mem(RobEntry(c), c.robEntries / WIDTH))
 
-  private val slotBits                 = log2Up(WIDTH)
+  private val slotBits                  = log2Up(WIDTH)
   private def position(tag: UInt): UInt = tag(c.tagBits - 2 downto 0)
   private def row(tag: UInt): UInt      = tag(c.tagBits - 2 downto slotBits)
 
@@ -199,7 +199,7 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
     val serial    = entry.isCsr || entry.isMret // these finish alone
     val ordinary  = done && !refetch && !exception && !serial
   }
-  private val slots = SLOTS.map(new Slot(_))
+  private val slots  = SLOTS.map(new Slot(_))
   private val oldest = slots.head
 
   // ---- Interrupts ----
@@ -217,8 +217,8 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
   private val takeInterrupt = mayAct && noticed.valid && !deviceGo
 
   // ---- What becomes of the oldest instruction, if it is not an ordinary one? ----
-  private val mayFinish = mayAct && !takeInterrupt
-  private val traps     = mayFinish && oldest.done && oldest.exception
+  private val mayFinish  = mayAct && !takeInterrupt
+  private val traps      = mayFinish && oldest.done && oldest.exception
   private val fetchAgain = mayFinish && oldest.refetch
 
   // A CSR instruction or MRET takes two cycles. In the first it waits until nothing older is unfinished, not
@@ -228,16 +228,16 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
     val finish  = started && mayFinish
     started := mayFinish && oldest.done && !oldest.exception && oldest.serial && io.storesDrained && !started
 
-    val operand  = RegNext(io.csrOperand)
+    val operand   = RegNext(io.csrOperand)
     val finishCsr = finish && oldest.entry.isCsr
   }
   io.csrSource := oldest.entry.rs1Physical
 
   // ---- Which ones finish? ----
   private val finishes = Vec(SLOTS.map { s =>
-    val upToHere     = slots.take(s + 1).map(_.ordinary).andR
+    val upToHere      = slots.take(s + 1).map(_.ordinary).andR
     val groupHasEnded = slots.take(s).map(_.entry.refetchAfter).orR
-    val ordinary     = mayFinish && upToHere && !groupHasEnded && !io.recover.kills(slots(s).tag)
+    val ordinary      = mayFinish && upToHere && !groupHasEnded && !io.recover.kills(slots(s).tag)
     if (s == 0) ordinary || serialLogic.finish else ordinary
   })
   private val finished = CountOne(finishes)
