@@ -14,7 +14,7 @@ cycle; up to six start executing. Code: `hw/spinal/riscv/cpu/ooo`. Sizes: `OooCo
               Read registers     Read registers        Read registers
                    |                  |                     |
               Execute x4         multiply/divide       address -> load/store unit
-              (0: branches)           |                     |
+              (3: branches)           |                     |
                    +--------> physical registers <----------+
                                       |
  in order:              reorder buffer: Commit, up to 4 per cycle
@@ -37,7 +37,8 @@ at most one checkpoint is taken per cycle.
 Whoever holds an instruction clears it by the end of R if `recover.kills(tag)`. That includes instructions moving
 between pipeline registers in R: mask the valid bit going INTO each register. A killed instruction must never
 write a physical register, complete, or touch the bus after R, because its register and tag are reused from R+1.
-Within R itself its late effects are harmless.
+Within R itself its late effects are harmless, except that it must not commit: an instruction behind
+the branch may already be complete.
 Two causes: a wrong guess (kills younger than the branch) and Commit (`everything`: trap, interrupt, CSR
 access, MRET, refetch). If both want R at once, `everything` wins.
 
