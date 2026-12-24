@@ -27,6 +27,25 @@ case class FloatControl() extends Bundle {
   val negatesC               = Bool()
 }
 
+/** The registers that a floating-point instruction uses, and whether it is a division or square root.
+  *
+  * Issue needs this early in a cycle, so it looks at as few bits as possible. It is right for every legal instruction.
+  * For others it can only make them wait for nothing.
+  */
+class FloatOperands(instruction: Bits) extends Area {
+  private val calculates = instruction(6)               // not a load or store
+  private val isPlain    = calculates && instruction(4) // not a fused one, so the highest bits say which
+  val a, b, c        = UInt(5 bits)
+  a := instruction(19 downto 15).asUInt
+  b := instruction(24 downto 20).asUInt
+  c := FloatControl.indexOfC(instruction)
+  val readsA         = calculates && !(isPlain && instruction(31) && instruction(28))
+  val readsB         = calculates ? !(isPlain && instruction(30)) | instruction(5)
+  val readsC         = calculates && !isPlain
+  val writes         = calculates ? !(isPlain && instruction(31) && !instruction(28)) | !instruction(5)
+  val isDivideOrSqrt = isPlain && !instruction(31) && instruction(28 downto 27) === 3
+}
+
 object FloatControl {
   private def LOAD    = B"0000111"
   private def STORE   = B"0100111"

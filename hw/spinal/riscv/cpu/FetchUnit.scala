@@ -28,35 +28,38 @@ class InstructionQueue[T <: Data](entry: HardType[T], depth: Int) extends Compon
   }
 
   private val banks = Seq.fill(2)(Mem(entry(), depth / 2))
-  private val write = RegInit(U(0, log2Up(depth) bits))
-  private val read  = RegInit(U(0, log2Up(depth) bits))
-  private val count = RegInit(U(0, log2Up(depth + 1) bits))
-  io.count := count
 
-  private val bankOutputs = Vec(banks.zipWithIndex.map { case (bank, b) =>
-    val takesFirst = write(0) === Bool(b == 1)
-    bank.write(
-      address = (takesFirst ? write | (write + 1)) >> 1,
-      data = takesFirst ? io.push(0).payload | io.push(1).payload,
-      enable = takesFirst ? io.push(0).valid | io.push(1).valid
-    )
-    val givesFirst = read(0) === Bool(b == 1)
-    bank.readAsync((givesFirst ? read | (read + 1)) >> 1)
-  })
-  io.heads(0).valid   := count =/= 0
-  io.heads(0).payload := read(0) ? bankOutputs(1) | bankOutputs(0)
-  io.heads(1).valid   := count > 1
-  io.heads(1).payload := read(0) ? bankOutputs(0) | bankOutputs(1)
-
-  private val pushCount = io.push(0).valid.asUInt +^ io.push(1).valid.asUInt
-  write := write + pushCount
-  read  := read + io.popCount
-  count := count + pushCount - io.popCount
-  when(io.flush) {
-    write := 0
-    read  := 0
-    count := 0
+  /** One end of the queue, which moves on by `count`. Each bank has its row in a register, so nothing has to be added
+    * up before the memories can be used.
+    */
+  private class End(count: UInt) {
+    val bank = RegInit(U(0, 1 bits)) // where the next entry is
+    val rows = Vec.fill(2)(RegInit(U(0, log2Up(depth) - 1 bits)))
+    bank := bank + count(0).asUInt
+    for (b <- 0 until 2) when(count(1) || (count(0) && bank === b)) { rows(b) := rows(b) + 1 }
+    when(io.flush) {
+      bank := 0
+      rows.foreach(_ := 0)
+    }
   }
+  private val pushCount = io.push(0).valid.asUInt +^ io.push(1).valid.asUInt
+  private val write     = new End(pushCount)
+  private val read      = new End(io.popCount)
+
+  private val outputs = Vec(banks.zipWithIndex.map { case (bank, b) =>
+    val which = write.bank =/= b // the first or the second entry
+    bank.write(write.rows(b), which ? io.push(1).payload | io.push(0).payload, enable = which ? io.push(1).valid | io.push(0).valid)
+    bank.readAsync(read.rows(b))
+  })
+
+  private val count = RegInit(U(0, log2Up(depth + 1) bits))
+  count := count + pushCount - io.popCount
+  when(io.flush) { count := 0 }
+  io.count := count
+  io.heads(0).valid   := count =/= 0
+  io.heads(0).payload := outputs(read.bank)
+  io.heads(1).valid   := count > 1
+  io.heads(1).payload := outputs(~read.bank)
 }
 
 /** Fetches ahead of the pipeline, two instructions at a time, into a queue.

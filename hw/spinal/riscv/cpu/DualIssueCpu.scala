@@ -724,8 +724,9 @@ class DualIssueCpu(
         floatUnit.io.pending.map(p => (p.valid, p.payload))
       def isPending(index: UInt): Bool = pending.map { case (valid, rd) => valid && rd === index }.reduce(_ || _)
 
-      val index = Vec(instruction(19 downto 15).asUInt, instruction(24 downto 20).asUInt, FloatControl.indexOfC(instruction))
-      val reads = Vec(control.readsA, control.readsB, control.readsC)
+      val operands = new FloatOperands(instruction)
+      val index    = Vec(operands.a, operands.b, operands.c)
+      val reads    = Vec(operands.readsA, operands.readsB, operands.readsC)
       floatRegisters.io.index := index
 
       // If two results for one register were on their way, they could arrive in the wrong order.
@@ -733,7 +734,7 @@ class DualIssueCpu(
         (execute.float.control.isDivide || execute.float.control.isSqrt))
       val inPipeline = LANES.map(l => execute.valid(l) && execute.lanes(l).control.isFloat || memory1.valid(l) && memory1.lanes(l).isFloat).reduce(_ || _)
       val mustWait   = (facts.isFloat && (index.zip(reads).map { case (i, r) => r && isPending(i) }.reduce(_ || _) ||
-        (control.writesFloat && isPending(rd)) || ((control.isDivide || control.isSqrt) && divides))) ||
+        (operands.writes && isPending(rd)) || (operands.isDivideOrSqrt && divides))) ||
         // A CSR instruction may ask for the flags. So it waits for all that could still raise some.
         (facts.isCsr && (inPipeline || floatUnit.io.busy))
 
