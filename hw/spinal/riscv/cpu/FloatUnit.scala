@@ -35,10 +35,10 @@ case class FloatControl() extends Bundle {
 class FloatOperands(instruction: Bits) extends Area {
   private val calculates = instruction(6)               // not a load or store
   private val isPlain    = calculates && instruction(4) // not a fused one, so the highest bits say which
-  val a, b, c        = UInt(5 bits)
+  val a, b, c = UInt(5 bits)
   a := instruction(19 downto 15).asUInt
   b := instruction(24 downto 20).asUInt
-  c := FloatControl.indexOfC(instruction)
+  c := isPlain ? b | instruction(31 downto 27).asUInt // an addition is 1 * a + b
   val readsA         = calculates && !(isPlain && instruction(31) && instruction(28))
   val readsB         = calculates ? !(isPlain && instruction(30)) | instruction(5)
   val readsC         = calculates && !isPlain
@@ -132,9 +132,6 @@ object FloatControl {
     c.readsC      := fused || c.addsOnly
     c
   }
-
-  /** The register that `c` comes from. An addition is a * 1 + c, so there it is the second one. */
-  def indexOfC(instruction: Bits): UInt = (isFused(instruction) ? instruction(31 downto 27) | instruction(24 downto 20)).asUInt
 }
 
 object FloatFlag {

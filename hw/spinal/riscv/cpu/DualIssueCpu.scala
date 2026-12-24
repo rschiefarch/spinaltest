@@ -733,7 +733,8 @@ class DualIssueCpu(
       val divides  = floatUnit.io.divides || (LANES.map(l => execute.valid(l) && execute.lanes(l).control.isFloat).reduce(_ || _) &&
         (execute.float.control.isDivide || execute.float.control.isSqrt))
       val inPipeline = LANES.map(l => execute.valid(l) && execute.lanes(l).control.isFloat || memory1.valid(l) && memory1.lanes(l).isFloat).reduce(_ || _)
-      val mustWait   = (facts.isFloat && (index.zip(reads).map { case (i, r) => r && isPending(i) }.reduce(_ || _) ||
+      val waitsFor   = Seq(operands.a, operands.b, instruction(31 downto 27).asUInt)
+      val mustWait   = (facts.isFloat && (waitsFor.zip(reads).map { case (i, r) => r && isPending(i) }.reduce(_ || _) ||
         (operands.writes && isPending(rd)) || (operands.isDivideOrSqrt && divides))) ||
         // A CSR instruction may ask for the flags. So it waits for all that could still raise some.
         (facts.isCsr && (inPipeline || floatUnit.io.busy))
