@@ -22,16 +22,10 @@ case class Halfword() extends Bundle {
   val jumps = Bool() // Fetch went on somewhere else after this
 }
 
-/** What decides where instructions start and end: see [[Halfword]]. */
-case class HalfwordKind() extends Bundle {
-  val long  = Bool()
-  val jumps = Bool()
-}
-
 /** A queue that takes in up to four halfwords per cycle, and gives out up to four.
   *
-  * There is a memory for every fourth position, each with its own read and write address in a register. So
-  * all that has to be done in a cycle is to rotate four halfwords into place.
+  * There is a memory for every fourth position, each with its own read and write address in a register. So all that has
+  * to be done in a cycle is to choose between four memories. On the way out, that is left to the user.
   */
 class HalfwordQueue(depth: Int) extends Component {
   require(isPow2(depth) && depth >= 8)
@@ -40,10 +34,10 @@ class HalfwordQueue(depth: Int) extends Component {
     val push  = slave Flow (Vec(Halfword(), 4))
     val first = in UInt (2 bits) // only these are pushed: first...
     val last  = in UInt (2 bits) // ...to last
-    val heads = out Vec (Halfword(), 4) // the oldest first. How many of them exist follows from `count`
-    val kinds = out Vec (HalfwordKind(), 4) // of the same halfwords
-    val count = out UInt (log2Up(depth + 1) bits)
-    val pop   = in Vec (Bool(), 4) // which of the heads to remove: the first few
+    val outputs = out Vec (Halfword(), 4) // the four oldest, but the oldest of them need not be output 0...
+    val oldest  = out Bits (4 bits)       // ...but is the one with a 1 here. The next one comes from the output after it.
+    val count   = out UInt (log2Up(depth + 1) bits) // how many there are, which can be less than four
+    val pop   = in Vec (Bool(), 4) // which of the outputs to remove, counted from the oldest: the first few
     val flush = in Bool ()
   }
 
@@ -70,21 +64,14 @@ class HalfwordQueue(depth: Int) extends Component {
   private val write  = new End(pushed)
   private val read   = new End(io.pop)
   private val banks  = Seq.fill(4)(Mem(Halfword(), depth / 4))
-  private val outputs = Vec(banks.zipWithIndex.map { case (bank, b) =>
+  for ((bank, b) <- banks.zipWithIndex) {
     bank.write(write.rows(b), io.push.payload(io.first + write.distance(b)), enable = write.used(b))
-    bank.readAsync(read.rows(b))
-  })
-  for (i <- 0 until 4) io.heads(i) := outputs(read.bank + i)
-
-  // The kinds decide how far the queue moves, and are chosen by bits of their own: `bank` has the instructions to turn
-  // around, and what drives so many wires is slow.
-  private val isFirst = RegInit(B(1, 4 bits))
-  isFirst := isFirst.rotateLeft(HalfwordQueue.count(io.pop).resize(2 bits))
-  when(io.flush) { isFirst := 1 }
-  for (i <- 0 until 4) {
-    io.kinds(i).long  := (0 until 4).map(b => isFirst(b) && outputs((b + i) % 4).long).reduceLeft(_ || _)
-    io.kinds(i).jumps := (0 until 4).map(b => isFirst(b) && outputs((b + i) % 4).jumps).reduceLeft(_ || _)
+    io.outputs(b) := bank.readAsync(read.rows(b))
   }
+  private val oldest = RegInit(B(1, 4 bits))
+  oldest := oldest.rotateLeft(HalfwordQueue.count(io.pop).resize(2 bits))
+  when(io.flush) { oldest := 1 }
+  io.oldest := oldest
 
   private val count = RegInit(U(0, log2Up(depth + 1) bits))
   count := count + HalfwordQueue.count(pushed) - HalfwordQueue.count(io.pop)
@@ -369,42 +356,59 @@ class DualFetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth
     val count  = halfwords.io.count
     val target = guessed.memory.readAsync(guessed.oldest)
 
-    /** An instruction that starts at one of two places, `later` or one halfword sooner. */
-    class Cut(at: Int, later: HalfwordKind => Bool, bitsLater: Bool) extends Area {
-      private def kind(at: Int) = halfwords.io.kinds(at)
-      private def isBroken(at: Int) = kind(at).long && kind(at).jumps
-      private def jumpsAt(at: Int)  = kind(at).jumps || (kind(at).long && kind(at + 1).jumps)
-      private def choose(value: Int => Bool): Bool = if (at == 0) value(0) else later(kind(0)) ? value(at + 1) | value(at)
-      val long   = choose(kind(_).long)
-      val broken = choose(isBroken)
-      val jumps  = choose(jumpsAt)
-
-      val low    = bitsLater ? halfwords.io.heads(at + 1) | halfwords.io.heads(at)
-      val high   = bitsLater ? halfwords.io.heads(at + 2) | halfwords.io.heads(at + 1)
+    /** The instruction that starts at one of the queue's outputs, if one does. To expand before it is known which outputs
+      * matter costs two more expanders, but not a longer path.
+      */
+    val instructionAt = Vec((0 until 4).map { at =>
+      val low      = halfwords.io.outputs(at)
+      val high     = halfwords.io.outputs((at + 1) % 4)
       val expander = new Expander(floatingPoint)
       expander.io.compressed := low.bits
       val instruction = low.long ? (high.bits ## low.bits) | expander.io.instruction
+      // Half an instruction must not do anything.
+      (low.long && low.jumps) ? B(0x00000013L, 32 bits) | instruction
+    })
+
+    def pick[T <: Data](which: Bits, values: collection.Seq[T]): T = {
+      val chosen = values.zipWithIndex.map { case (value, i) => value.asBits.andMask(which(i)) }.reduceBalancedTree(_ | _)
+      chosen.as(values.head)
     }
-    val first  = new Cut(0, _ => False, False)
-    val second = new Cut(1, _.long, first.low.long)
+    // The four oldest halfwords, in order.
+    val order = (0 until 4).map(i => halfwords.io.oldest.rotateLeft(i))
+    val long  = Vec(order.map(pick(_, halfwords.io.outputs.map(_.long))))
+    val jumps = Vec(order.map(pick(_, halfwords.io.outputs.map(_.jumps))))
+
+    /** An instruction that starts at the oldest halfword or one of the next two. */
+    case class Cut() extends Bundle {
+      val long, broken, jumps = Bool()
+    }
+    def cutAt(i: Int): Cut = {
+      val cut = Cut()
+      cut.long   := long(i)
+      cut.broken := long(i) && jumps(i)
+      cut.jumps  := jumps(i) || (long(i) && jumps(i + 1))
+      cut
+    }
+    val first  = cutAt(0)
+    val second = long(0) ? cutAt(2) | cutAt(1)
+    val instructionsCut = Seq(pick(order(0), instructionAt), pick(long(0) ? order(2) | order(1), instructionAt))
 
     // The rest decides how far the queue moves, and so what is at its head in the next cycle. So it has to be quick.
     val room   = instructions.io.count <= INSTRUCTIONS - 2
     val exists = Vec((0 until 4).map(i => count > i)) // of the halfwords at the head
-    val long   = first.long
-    val firstFits  = exists(0) && (exists(1) || !long || first.broken)
-    val secondFits = second.long ? (long ? exists(3) | exists(2)) | (long ? exists(2) | exists(1))
+    val firstFits  = exists(0) && (exists(1) || !first.long || first.broken)
+    val secondFits = second.long ? (first.long ? exists(3) | exists(2)) | (first.long ? exists(2) | exists(1))
     // One guess at a time, and a broken instruction only as the first.
     val gives = Vec(room && firstFits,
       room && secondFits && !first.broken && !second.broken && !(first.jumps && second.jumps))
     halfwords.io.pop(0) := gives(0)
-    halfwords.io.pop(1) := (gives(0) && long && !first.broken) || gives(1)
-    halfwords.io.pop(2) := gives(1) && (long || second.long)
-    halfwords.io.pop(3) := gives(1) && long && second.long
+    halfwords.io.pop(1) := (gives(0) && first.long && !first.broken) || gives(1)
+    halfwords.io.pop(2) := gives(1) && (first.long || second.long)
+    halfwords.io.pop(3) := gives(1) && first.long && second.long
 
-    val secondPc = first.jumps ? target | (long ? ahead(2) | ahead(1))
+    val secondPc = first.jumps ? target | (first.long ? ahead(2) | ahead(1))
     val jumped   = (gives(0) && first.jumps) || (gives(1) && second.jumps) // at most one of them
-    val length1  = long ? U(2, 3 bits) | U(1, 3 bits)
+    val length1  = first.long ? U(2, 3 bits) | U(1, 3 bits)
     val length2  = second.long ? U(2, 3 bits) | U(1, 3 bits)
     base  := jumped ? target | pc
     moved := 0
@@ -422,13 +426,11 @@ class DualFetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth
       val push = instructions.io.push(i)
       push.valid        := gives(i)
       push.pc           := (if (i == 0) pc else secondPc)
-      push.instruction  := cut.instruction
+      push.instruction  := instructionsCut(i)
       push.compressed   := !cut.long
       push.guessedTaken := cut.jumps
       push.guess        := guessed.oldest
       push.broken       := cut.broken
     }
-    // Half an instruction must not do anything.
-    when(first.broken) { instructions.io.push(0).instruction := B(0x00000013L, 32 bits) }
   }
 }
