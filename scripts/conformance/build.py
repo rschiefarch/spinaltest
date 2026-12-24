@@ -23,10 +23,11 @@ GCC = [TOOL + "gcc", "-static", "-mcmodel=medany", "-fvisibility=hidden", "-nost
 # The expected results in the repository come from a machine with compressed instructions, where a jump to
 # an address that is not a multiple of 4 is allowed. On ours it must trap, so QEMU supplies these.
 FROM_QEMU = {f"misalign-{t}-01" for t in ("beq", "bge", "bgeu", "blt", "bltu", "bne", "jal")} | {"misalign2-jalr-01"}
-# One word there is a constant minus a code address, and QEMU's memory starts at 0x80000000 instead of 0.
+# One word there is a constant minus a code address (with compressed instructions, a difference of two), and QEMU's memory starts at 0x80000000 instead of 0.
 ADDRESS_WORDS = {"misalign-jal-01": [0]}
 # The group K is for cryptography. These are its instructions that Zbb has too.
-BIT_MANIPULATION = {f"{t}-01" for t in ("andn", "orn", "xnor", "rol", "ror", "rori", "rev8")}
+BIT_MANIPULATION = {f"{t}-01" for t in ("andn", "orn", "xnor", "rol", "ror", "rori")}
+# (Its rev8-01 tests another instruction, brev8, in spite of the name.)
 # Here the specification leaves a choice, and we chose as the repository's machine did, not as QEMU does.
 QEMU_DIFFERS = {"cebreak-01"} | {f"misalign-{t}-01" for t in ("lh", "lhu", "lw", "sh", "sw")} | {  # it does these without a trap
     "ebreak"}  # it leaves, like in cebreak-01, mtval 0 rather than the instruction's address
@@ -149,7 +150,6 @@ def arch_test(group, name):
             assert qemu_signature(qemus, compressed=True) == stored, f"{name}: not explained by compressed instructions"
             for i in ADDRESS_WORDS.get(name, []):
                 simulated[i] = (simulated[i] + 0x80000000) % 2**32
-                stored[i] = (stored[i] + 0x80000000) % 2**32
             source, expected, expected_compressed = "QEMU", simulated, stored
     return write_image(ours, "arch-" + group, name, source, expected, expected_compressed)
 

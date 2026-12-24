@@ -113,7 +113,7 @@ class ConformanceBench(core: SocBench) {
 
 object ConformanceBench {
   val RAM_BYTES       = 2 * 1024 * 1024 // the jal test spans almost 2 MiB
-  val MAX_CYCLES      = 100000
+  val MAX_CYCLES      = 4000000 // the longest take about a million
   val UNEXPECTED_TRAP = 1337 // riscv-tests puts this in the result then
 }
 
@@ -133,7 +133,7 @@ class ConformanceTest extends AnyFunSuite {
   /** From the suites' own lists, at the commits that scripts/conformance.sh names. */
   private val sizes = Map("rv32ui" -> 43, "rv32um" -> 8, "rv32mi" -> 16,
     "arch-I" -> 38, "arch-M" -> 8, "arch-privilege" -> 16, "arch-Zifencei" -> 1,
-    "rv32uc" -> 1, "rv32uf" -> 11, "rv32uzba" -> 3, "rv32uzbb" -> 18, "arch-C" -> 27, "arch-F" -> 145, "arch-K" -> 7)
+    "rv32uc" -> 1, "rv32uf" -> 11, "rv32uzba" -> 3, "rv32uzbb" -> 18, "arch-C" -> 27, "arch-F" -> 146, "arch-K" -> 6)
 
   private val images = ConformanceImage.all
 
