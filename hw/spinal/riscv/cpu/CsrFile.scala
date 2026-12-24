@@ -94,7 +94,17 @@ class CsrFile(retiredBits: Int = 2) extends Component {
 
   private val timerPending    = io.timerInterrupt && timerEnable
   private val externalPending = io.externalInterrupt && externalEnable
-  io.interrupt.valid   := interruptsOn && (timerPending || externalPending)
+  private val waiting         = interruptsOn && (timerPending || externalPending)
+
+  // An interrupt that is waiting when a handler returns is taken at once: the specification asks for that. One
+  // that comes later has to let one instruction finish first. Otherwise a fast timer could restart a
+  // division for ever, and the program would never get past it.
+  private val hasReturned  = RegNext(io.mret) init False
+  private val letOneFinish = RegInit(False)
+  when(io.retired =/= 0 || io.trap.valid) { letOneFinish := False }
+  when(hasReturned) { letOneFinish := !waiting }
+
+  io.interrupt.valid   := waiting && !letOneFinish
   io.interrupt.payload := externalPending ? U(Cause.EXTERNAL_INTERRUPT, 4 bits) | U(Cause.TIMER_INTERRUPT, 4 bits)
 
   // ---- Reads ----

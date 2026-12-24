@@ -104,6 +104,22 @@ class StressLockstepTest extends AnyFunSuite {
   }
 }
 
+/** Programs written to break the out-of-order core, on every kind of bus and with interrupts that come back
+  * as soon as the last one is done.
+  */
+class WildLockstepTest extends AnyFunSuite {
+  private val interrupts = Seq(Interrupts.Random, Interrupts.SoonAgain, Interrupts.Never)
+  for {
+    core      <- TrapBench.cores ++ TrapBench.outOfOrderVariants
+    (mix, m)  <- WildProgram.mixes.zipWithIndex
+    (hold, h) <- Seq(BusHold.never, BusHold.sometimes, BusHold.mostly, BusHold.bursts, BusHold.oneIn31).zipWithIndex
+  } test(s"$core, wild program with $mix, on $hold") {
+    val seed  = 10 * m + h + 1
+    val stats = core.lockstepWith(s"wild_${m}_$h", WildProgram(seed, mix), seed, interrupts((m + h) % 3), hold, maxCycles = 1500000)
+    assert(stats.retired > 1000, s"too little happened: $stats")
+  }
+}
+
 /** Traps, checked one cause at a time. */
 class TrapTest extends AnyFunSuite {
   for (core <- SocBench.cores) {
@@ -320,6 +336,102 @@ class TrapTest extends AnyFunSuite {
         soc.onGpioWrite(value => calls :+= value)
         soc.waitUntil(calls.nonEmpty)
         assert(calls == Vector(delays.size.toLong), "calls of the handler")
+      }
+    }
+
+    test(s"$core, a division gets done although the timer keeps interrupting it") {
+      // The interrupt comes back a little later each time, so also during every step of the division.
+      val asm = new Assembler
+      import asm._
+      la(t0, "handler")
+      csrw(Csr.MTVEC, t0)
+      li(s0, MemoryMap.TIMER)
+      li(s1, MemoryMap.GPIO)
+      li(s2, 30) // the time from one interrupt to the next
+      li(a0, 1000)
+      li(a1, 7)
+      li(t0, 1 << 7)
+      csrw(Csr.MIE, t0)
+      sw(zero, 12, s0)
+      label("next")
+      li(s3, 0) // counts interrupts
+      sw(zero, 8, s0) // the first one is waiting from now on
+      csrrsi(zero, Csr.MSTATUS, 1 << 3)
+      divu(a2, a0, a1)
+      divu(a3, a2, a1)
+      csrrci(zero, Csr.MSTATUS, 1 << 3)
+      sw(a3, 0, s1)
+      addi(s2, s2, 1)
+      j("next")
+
+      label("handler")
+      addi(s3, s3, 1)
+      lw(t1, 0, s0)
+      add(t1, t1, s2)
+      sw(t1, 8, s0)
+      mret()
+
+      core.run("division_and_timer", assemble(), maxCycles = 40000) { soc =>
+        var results = Vector[Long]()
+        soc.onGpioWrite(value => results :+= value)
+        soc.waitUntil(results.size == 60)
+        assert(results.forall(_ == 20))
+      }
+    }
+
+    test(s"$core, an interrupt that is still waiting when the handler returns is taken at once") {
+      val asm = new Assembler
+      import asm._
+      la(t0, "handler")
+      csrw(Csr.MTVEC, t0)
+      li(s0, MemoryMap.TIMER)
+      li(s1, MemoryMap.GPIO)
+      li(s2, 5) // so many interrupts, then the handler silences the timer
+      li(s3, -1)
+      li(t0, 1 << 7)
+      csrw(Csr.MIE, t0)
+      sw(zero, 12, s0)
+      sw(zero, 8, s0) // waiting from now on
+      csrrsi(zero, Csr.MSTATUS, 1 << 3)
+      for (_ <- 0 until 40) nop()
+      label("halt")
+      j("halt")
+
+      label("handler")
+      csrr(t1, Csr.MEPC)
+      sw(t1, 0, s1)
+      addi(s2, s2, -1)
+      bnez(s2, "return")
+      sw(s3, 12, s0)
+      label("return")
+      mret()
+
+      core.run("still_waiting", assemble(), maxCycles = 5000) { soc =>
+        var places = Vector[Long]()
+        soc.onGpioWrite(value => places :+= value)
+        soc.waitUntil(places.size == 5)
+        soc.cycles(300)
+        assert(places.size == 5, "interrupts")
+        assert(places.distinct.size == 1, s"the program went on in between: ${places.map(_.toHexString)}")
+      }
+    }
+
+    test(s"$core, an address where there is nothing reads as zero, even right after a store to it") {
+      val asm = new Assembler
+      import asm._
+      li(s1, MemoryMap.GPIO)
+      li(t0, 0x8000) // above the RAM, below the devices
+      li(t1, 0x5a)
+      sw(t1, 0, t0)
+      lw(t2, 0, t0)
+      sw(t2, 0, s1)
+      label("halt")
+      j("halt")
+      core.run("nothing_there", assemble(), maxCycles = 2000) { soc =>
+        var seen = Vector[Long]()
+        soc.onGpioWrite(value => seen :+= value)
+        soc.waitUntil(seen.nonEmpty)
+        assert(seen == Vector(0L))
       }
     }
 

@@ -45,7 +45,9 @@ class Soc(config: SocConfig) extends Component {
     case FiveStage  => new Cpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
     case SevenStage => new SevenStageCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
     case DualIssue  => new DualIssueCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
-    case OutOfOrder(core) => new OutOfOrderCpu(MemoryMap.RAM, core)
+    case OutOfOrder(core) =>
+      // Only RAM may be read early. Everything else, even an address where there is nothing, is read in order.
+      new OutOfOrderCpu(MemoryMap.RAM, core.copy(isPlainMemory = _ < config.ramBytes))
   }
   val ram   = new OnChipRam(config.ramBytes, config.program, cpu.fetchWords)
   val uart  = new Uart(config.clocksPerBit)

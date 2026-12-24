@@ -34,6 +34,30 @@ class TrapSoc(config: SocConfig) extends Soc(config) {
     ram.banks(index % cpu.fetchWords).getBigInt(index / cpu.fetchWords).toLong
 }
 
+/** When the bench makes the data bus wait: a function of the cycle number. */
+case class BusHold(name: String)(val holds: (Random, Int) => Boolean) {
+  override def toString: String = name
+}
+
+object BusHold {
+  val never     = BusHold("a bus that is always ready")((_, _) => false)
+  val sometimes = BusHold("a slow bus")((random, cycle) =>
+    random.nextInt(3) == 0 || (cycle / 64) % 5 == 4 && random.nextInt(8) != 0)
+  val mostly    = BusHold("a very slow bus")((random, _) => random.nextInt(8) != 0)
+  val bursts    = BusHold("a bus that stops for 200 cycles")((_, cycle) => cycle % 250 < 200)
+  val oneIn31   = BusHold("a bus that is ready in one cycle of 31")((_, cycle) => cycle % 31 != 0) // the rhythm of the load/store unit
+}
+
+/** When the bench raises an interrupt line. */
+sealed trait Interrupts
+object Interrupts {
+  case object Never extends Interrupts
+  case object Random extends Interrupts
+
+  /** Soon after the handler of the one before has returned. */
+  case object SoonAgain extends Interrupts
+}
+
 class TrapBench(val name: String, pipeline: Pipeline) {
   override def toString: String = name
 
@@ -57,7 +81,11 @@ class TrapBench(val name: String, pipeline: Pipeline) {
   /** Runs `program` on the chip and on the model, comparing every finished instruction and
     * every data-bus access. With `interrupts`, both lines are raised at random moments.
     */
-  def lockstep(runName: String, program: Seq[BigInt], seed: Int, interrupts: Boolean, holds: Boolean = false, maxCycles: Int = 400000): Stats = {
+  def lockstep(runName: String, program: Seq[BigInt], seed: Int, interrupts: Boolean, holds: Boolean = false, maxCycles: Int = 400000): Stats =
+    lockstepWith(runName, program, seed, if (interrupts) Interrupts.Random else Interrupts.Never,
+      if (holds) BusHold.sometimes else BusHold.never, maxCycles)
+
+  def lockstepWith(runName: String, program: Seq[BigInt], seed: Int, interrupts: Interrupts, hold: BusHold, maxCycles: Int = 400000): Stats = {
     var stats: Stats = null
     compiled.doSim(runName, seed) { dut =>
       SimTimeout(maxCycles * 10L)
@@ -127,7 +155,9 @@ class TrapBench(val name: String, pipeline: Pipeline) {
             timerHigh = false
             extHigh = false
             countdown = if (random.nextInt(4) == 0) 1 + random.nextInt(4) else 1 + random.nextInt(150)
+            if (interrupts == Interrupts.SoonAgain) countdown = Int.MaxValue // until the handler returns
           }
+          if (countdown > 1000 && trace.instruction.toLong == 0x30200073L) countdown = 1 + random.nextInt(90) // MRET
           if (failure.isEmpty) {
             val expected = model.step()
             history += f"cycle $cycle%6d  $actual"
@@ -152,9 +182,9 @@ class TrapBench(val name: String, pipeline: Pipeline) {
           busSeen.find(_.write).foreach(store => fail(s"cycle $cycle: the CPU did [$store] before the instruction finished"))
         }
 
-        if (holds) dut.busHold #= random.nextInt(3) == 0 || (cycle / 64) % 5 == 4 && random.nextInt(8) != 0
+        dut.busHold #= hold.holds(random, cycle)
 
-        if (interrupts && !timerHigh && !extHigh) {
+        if (interrupts != Interrupts.Never && !timerHigh && !extHigh) {
           countdown -= 1
           if (countdown <= 0) {
             random.nextInt(3) match {

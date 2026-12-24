@@ -36,12 +36,25 @@
 - 2026-12-24: "4 wide" means that four instructions are fetched, renamed and finished per cycle. Up to six can start: four
   integer ones (one of them a branch or jump), one multiplication or division, and one load or store.
 - 2026-12-24: The sizes in `OooConfig` (64 instructions in flight, 96 physical registers, queues of 8 to 32) are
-  usual for a core of this width, not tuned.
+  usual for a core of this width, not tuned. A group of four only enters when each queue has room for four,
+  whatever the group holds. So very small queues are slower than they look.
 - 2026-12-24: Size and clock speed were not a goal for the out-of-order core. The owner asked for the best design to learn from,
   on whatever FPGA it needs.
 - 2026-12-24: Loads run before older stores whose addresses are not known yet. One that turns out wrong is done again, and a
   small table makes that load wait the next time.
-- 2026-12-24: Addresses from 0x10000000 up are devices: read only once, in order, when nothing can cancel the read any more.
+- 2026-12-24: Everything outside RAM counts as a device for the out-of-order core: read only once, in order, when nothing can
+  cancel the read any more. That includes addresses where there is nothing. (Until the review only addresses from
+  0x10000000 up did, so a load from an address without memory could see a store to it.)
+- 2026-12-24: In all four cores, an interrupt that arrives after a handler has returned lets one instruction finish first. Before,
+  a timer that came back within about 50 cycles could restart a division for ever. An interrupt that is already waiting when
+  the handler returns is still taken at once, as the specification asks, so a handler that never removes the
+  cause still blocks the program. This is the only change to the three older cores on this branch.
+- 2026-12-24: A program that changes its own code needs a CSR write after the store, and in the out-of-order core that matters
+  more than in the others. A store reaches RAM only after it is finished, and possibly much later if a device in front of it
+  is busy. Until then any number of instructions may still see the old code. `FENCE.I` would be the proper way.
+- 2026-12-24: For the same reason, a store that removes the cause of an interrupt may take effect many instructions later in the
+  out-of-order core. `MRET` and CSR instructions wait for it, so a handler that ends normally is safe. Code outside a
+  handler must expect one interrupt with nothing to do.
 - 2026-12-24: One branch or jump per group of four, one checkpoint each. Two would need a second branch unit to be of much use.
 - 2026-12-24: Every CSR instruction and `MRET` empties the out-of-order core. That is slow (about 10 cycles) but simple, and
   they are rare. As in the other wide cores, a program that changes its own code needs one after the change.
