@@ -214,6 +214,9 @@ class LoadStoreBench(dut: LoadStoreHarness, config: OooConfig, seed: Int, plainP
   private var goLingers                      = false
 
   private var cycle      = 0
+  private val loadRoom   = new BackEndBench.RoomModel(config.loadQueueEntries, most = 4)
+  private val storeRoom  = new BackEndBench.RoomModel(config.storeQueueEntries, most = 4)
+  for (room <- Seq(loadRoom, storeRoom)) room.next(0, 0) // one cycle has gone by since the reset
   private var lastCommit = 0
 
   private def check(condition: Boolean, message: => String): Unit =
@@ -233,8 +236,12 @@ class LoadStoreBench(dut: LoadStoreHarness, config: OooConfig, seed: Int, plainP
   private def observe(): Unit = {
     val loadsHeld  = buffer.count(_.op.kind == Load) + commitLoads
     val storesHeld = buffer.count(_.op.kind == Store) + waitingStores.size
-    val room       = loadsHeld <= config.loadQueueEntries - 4 && storesHeld <= config.storeQueueEntries - 4
+    val room       = loadRoom.now && storeRoom.now
     check(unit.io.canAccept.toBoolean == room, s"canAccept is not $room with $loadsHeld loads and $storesHeld stores")
+    check(!room || (loadsHeld <= config.loadQueueEntries - 4 && storesHeld <= config.storeQueueEntries - 4), "said there is room")
+    val enters     = pins.tryFire.toBoolean && room
+    loadRoom.next(loadsHeld, if (enters) group.count(_.op.kind == Load) else 0)
+    storeRoom.next(storesHeld, if (enters) group.count(_.op.kind == Store) else 0)
     counters.add("queue full", !room)
     val drained = !waitingStores.exists(_.committedIn < cycle)
     check(unit.io.storesDrained.toBoolean == drained, s"storesDrained is not $drained")

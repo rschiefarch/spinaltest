@@ -33,10 +33,11 @@ class PhysicalRegisterFile(c: OooConfig, readPorts: Int, writePorts: Int) extend
   }
 
   for ((index, value) <- io.index.zip(io.value)) {
-    value := Vec(copies.map(_.readAsync(index)))(newestCopy(index))
-    for (write <- io.writes) {
-      when(write.valid && write.register === index) { value := write.value }
-    }
-    when(index === 0) { value := 0 }
+    // The results come late in the cycle, so they pass as little as possible: what to choose is known early.
+    val stored  = Vec(copies.map(_.readAsync(index)))(newestCopy(index))
+    val exists  = index =/= 0
+    val matches = io.writes.map(write => write.valid && write.register === index && exists)
+    val fresh   = matches.zip(io.writes).map { case (m, write) => write.value.andMask(m) }
+    value := (fresh :+ stored.andMask(exists && !matches.orR)).reduceBalancedTree(_ | _)
   }
 }

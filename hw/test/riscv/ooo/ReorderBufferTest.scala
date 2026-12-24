@@ -65,6 +65,11 @@ class ReorderBufferTest extends AnyFunSuite {
     rob.step() // the flush
     outcome.csrRead
   }
+  /** Commit looks one cycle ahead, so what has just completed finishes only after this. */
+  private def lookAhead(rob: Driver): Unit = {
+    val outcome = rob.step()
+    assert(outcome.finished.isEmpty && !outcome.trapped && outcome.flush.isEmpty)
+  }
   private def readCsr(rob: Driver, address: Int): Long = finish(rob, Instr.csr(0, address, funct3 = 2, 0)).get
 
   test("reorder buffer: a trap in any slot lets the older ones finish, and throws the younger ones away") {
@@ -74,6 +79,7 @@ class ReorderBufferTest extends AnyFunSuite {
         val fault = plain(0x100 + 4 * slot).copy(startsComplete = atDispatch, exception = Some((2, 0x1234L + slot)))
         rob.step(Seq.tabulate(4)(s => if (s == slot) fault else plain(0x100 + 4 * s)))
         if (slot > 0 || !atDispatch) rob.step(complete = rob.live.filterNot(_.complete))
+        lookAhead(rob)
         if (slot > 0) assert(rob.step().finished.size == slot)
         assert(rob.step().trapped)
         assert(rob.step().flush.isEmpty && rob.live.isEmpty)
@@ -90,6 +96,7 @@ class ReorderBufferTest extends AnyFunSuite {
         val faults = rob.live.tail
         for (group <- order.grouped(together)) rob.step(complete = group.map(faults(_)))
         rob.step(complete = Seq(rob.live.head))
+        lookAhead(rob)
         assert(pcs(rob.step().finished) == Seq(0x100))
         assert(rob.step().trapped)
         rob.step()
@@ -118,13 +125,14 @@ class ReorderBufferTest extends AnyFunSuite {
         rob.step(Seq(wrong, finished(0x208), finished(0x20c)))
         rob.step(complete = rob.live.filterNot(_.complete))
         assert(rob.recoveryNow.nonEmpty)
-        val outcome = rob.step()
+        lookAhead(rob)
+        // The tags are free at once. The new owners must not inherit anything.
+        val outcome = rob.step(Seq(plain(0x300), plain(0x304), plain(0x308)))
         assert(outcome.finished.size == before + 1 && outcome.finished.last.instr.pc == 0x200, name)
         assert(outcome.flush.isEmpty && !outcome.trapped, name)
-        // The tags are free at once. The new owners must not inherit anything.
-        rob.step(Seq(plain(0x300), plain(0x304), plain(0x308)))
         for (_ <- 0 until 3) assert(rob.step().finished.isEmpty, name)
         rob.step(complete = rob.live)
+        lookAhead(rob)
         assert(rob.step().finished.size == 3, name)
       }
     }
@@ -164,8 +172,10 @@ class ReorderBufferTest extends AnyFunSuite {
         rob.step(Seq(Instr(0x204, isStore = true), plain(0x208).copy(isLoad = true), plain(0x20c)))
         for (_ <- 0 until 2) assert(rob.step().finished.isEmpty)
         rob.step(complete = rob.live)
+        lookAhead(rob)
         assert(rob.step().finished.size == 3)
         rob.step(Seq.fill(1 + round % 4)(finished(0))) // start the next round at another position
+        lookAhead(rob)
         rob.step()
       }
     }
@@ -178,6 +188,7 @@ class ReorderBufferTest extends AnyFunSuite {
         rob.step(Seq(plain(0x200).copy(isLoad = true, stackPointer = 9), plain(0x204)))
         rob.step(complete = rob.live.filter(_.instr.pc >= 0x200))
         rob.step(complete = Seq(rob.live.head), violation = rob.live.find(_.instr.isLoad))
+        lookAhead(rob)
         assert(rob.step().finished.size == between + 1)
         val outcome = rob.step()
         assert(outcome.finished.isEmpty && outcome.flush.contains(large.Flush(0x200, 9)))
@@ -210,6 +221,7 @@ class ReorderBufferTest extends AnyFunSuite {
       rob.external = false
       rob.step()
       rob.step(Seq(finished(0x500)))
+      lookAhead(rob)
       assert(pcs(rob.step().finished) == Seq(0x500))
     }
   }
@@ -286,6 +298,7 @@ class ReorderBufferTest extends AnyFunSuite {
     large.simulate("drain", 1) { rob =>
       for (last <- Seq(Instr.csr(0x200, Csr.MSCRATCH, funct3 = 5, 3), Instr(0x200, isMret = true, startsComplete = true))) {
         rob.step(Seq.fill(3)(Instr(0x100, isStore = true, startsComplete = true)) :+ last)
+        lookAhead(rob)
         assert(rob.step(drain = false).finished.size == 3)
         for (_ <- 0 until 6) assert(rob.step(drain = false).finished.isEmpty)
         while (rob.pendingStores > 0) assert(rob.step().finished.isEmpty)
@@ -329,6 +342,7 @@ class ReorderBufferTest extends AnyFunSuite {
     large.simulate("refetch_after", 1) { rob =>
       for (slot <- 0 to 3) {
         rob.step(Seq.tabulate(4)(s => finished(0x100 + 4 * s).copy(refetchAfter = s == slot, stackPointer = s)))
+        lookAhead(rob)
         val outcome = rob.step()
         assert(outcome.finished.size == slot + 1 && outcome.flush.contains(large.Flush(0x104 + 4 * slot, slot)))
         assert(rob.step().finished.isEmpty && rob.live.isEmpty)
@@ -341,10 +355,13 @@ class ReorderBufferTest extends AnyFunSuite {
       for (_ <- 0 until 16) rob.step(Seq.fill(4)(plain(0x100)))
       assert(!rob.canAllocate && rob.live.size == 64)
       rob.step(complete = rob.live.slice(1, 8))
+      rob.step(complete = rob.live.slice(8, 12))
       rob.step(complete = rob.live.take(1))
+      lookAhead(rob)
+      assert(rob.step().finished.size == 4 && !rob.canAllocate) // that there is room is noticed one cycle later
       assert(rob.step().finished.size == 4 && rob.canAllocate)
       assert(rob.step(Seq.fill(4)(plain(0x200))).finished.size == 4) // in and out in the same cycle
-      assert(rob.live.size == 60 && rob.canAllocate)
+      assert(rob.live.size == 56 && rob.canAllocate)
     }
   }
 }

@@ -38,8 +38,10 @@
 - 2026-12-24: The sizes in `OooConfig` (64 instructions in flight, 96 physical registers, queues of 8 to 32) are
   usual for a core of this width, not tuned. A group of four only enters when each queue has room for four,
   whatever the group holds. So very small queues are slower than they look.
-- 2026-12-24: Vivado is not installed here, so size and clock come from Yosys and nextpnr. The clock of the out-of-order core is
-  an estimate after placement, for a version with small queues: wiring it did not finish.
+- 2026-12-24: Vivado is not installed here, so size and clock come from Yosys and nextpnr. The full out-of-order core fits on no
+  ECP5, so its size is counted for an Artix-7 200T, without placing it. The clock comes from `medium-out-of-order`, a version
+  with half the queues, on the largest ECP5. It is an estimate after placement, as the wiring did not finish. Clock and work per cycle must come from the same version:
+  one with queues of four has a better clock, but does less per cycle than the simplest processor.
 - 2026-12-24: Size and clock speed were not a goal for the out-of-order core. The owner asked for the best design to learn from,
   on whatever FPGA it needs.
 - 2026-12-24: Loads run before older stores whose addresses are not known yet. One that turns out wrong is done again, and a
@@ -71,3 +73,9 @@
   are never held up for good. In theory a device that is ready in exactly the opposite rhythm could still starve one.
 - 2026-12-24: The table of loads that must wait has 64 one-bit entries and is cleared every 16384 cycles, as programs change
   their ways.
+- 2026-12-24: The out-of-order core was rearranged for size and clock speed, at the cost of about 3% of its work per cycle at full
+  size, and about 15% with half the queues. There, being told a cycle late that there is room matters more.
+- 2026-12-24: Each integer port has a queue of its own, filled in turn, instead of one queue for all four. Long results share the
+  first port's register write port, and CSR instructions borrow the multiplier's ports.
+- 2026-12-24: Tried and dropped: telling the instructions that wait for a load one cycle later. It cost 6 to 8% of the work per cycle
+  and did not raise the clock.

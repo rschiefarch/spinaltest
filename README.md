@@ -58,7 +58,7 @@ warnings during simulation; they are harmless.
 | 13 | `cpu/DualIssueCpu.scala` | Superscalar: pairing instructions, two lanes, precise traps inside a pair |
 | 14 | `docs/OUT-OF-ORDER.md`, `cpu/ooo/Types.scala` | Out-of-order execution: the plan, and the rules that all blocks share |
 | 15 | `cpu/ooo/Renamer.scala` | More registers than the program knows of; going back to a checkpoint |
-| 16 | `cpu/ooo/IssueQueue.scala` | Instructions that wait for their operands, and leave oldest first |
+| 16 | `cpu/ooo/PortQueue.scala`, `IssueQueue.scala` | Instructions that wait for their operands, and leave oldest first |
 | 17 | `cpu/ooo/ReorderBuffer.scala` | Finishing in program order, whatever order the work was done in |
 | 18 | `cpu/ooo/LoadStoreUnit.scala` | Loads that overtake stores, and are caught when that was wrong |
 | 19 | `cpu/ooo/WideFetchUnit.scala`, `BranchHistory.scala` | Guessing far ahead, and learning from the route taken |
@@ -84,9 +84,10 @@ not tried on a board. Speed is work per cycle times clock, averaged over the ben
 | 5-stage | 31.7 MHz | 5815 | 1494 | 1.29 | 1.29 |
 | 7-stage | 70.9 MHz | 6221 | 1944 | 1.11 | 2.48 |
 | **Dual-issue** | 60.9 MHz | 10165 | 2781 | 1.41 | **2.71** |
-| Out-of-order | see below | about 122,000 | 15,989 | **2.93** | see below |
+| Out-of-order, medium | about 28 MHz | 72,381 | 11,304 | 2.40 | about 2.1 |
+| Out-of-order | does not fit | 98,354 | 13,104 | **2.83** | |
 
-The FPGA has 24,288 LUTs. Each version also uses 16 block RAMs and 4 multipliers. Placement is partly
+The FPGA has 24,288 LUTs. The out-of-order cores are for the largest ECP5 (LFE5U-85F), which has 83,640. Each version also uses 16 block RAMs and 4 multipliers. Placement is partly
 random: single runs of one version differ by up to 10%, so treat small differences with care.
 
 Instructions per cycle (IPC), from `BenchmarkTest`. The ideal is 1.00, 2.00 for dual-issue and 4.00 for
@@ -94,17 +95,17 @@ out-of-order.
 
 | Benchmark | 5-stage, no predictor | 5-stage | 7-stage | Dual-issue | Out-of-order |
 |---|---|---|---|---|---|
-| Sum of 1000 words | 0.57 | 0.80 | 0.67 | 1.00 | 3.99 |
-| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 | 0.93 | 1.70 |
-| CRC-32, bit by bit | 0.66 | 0.82 | 0.69 | 0.79 | 0.79 |
-| 10x10 matrix multiply | 0.60 | 0.70 | 0.63 | 0.77 | 2.33 |
-| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 | 0.94 | 1.62 |
-| Four independent hashes | 0.90 | 1.00 | 1.00 | 1.99 | 3.56 |
+| Sum of 1000 words | 0.57 | 0.80 | 0.67 | 1.00 | 3.98 |
+| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 | 0.93 | 1.64 |
+| CRC-32, bit by bit | 0.66 | 0.82 | 0.69 | 0.79 | 0.73 |
+| 10x10 matrix multiply | 0.60 | 0.70 | 0.63 | 0.77 | 2.26 |
+| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 | 0.94 | 1.61 |
+| Four independent hashes | 0.90 | 1.00 | 1.00 | 1.99 | 3.55 |
 | Divisions with other work | 0.44 | 0.45 | 0.45 | 0.51 | 0.82 |
 | Unrolled copy and sum | 0.88 | 1.00 | 0.99 | 1.35 | 1.90 |
-| Recursive quicksort, 128 words | 0.61 | 0.77 | 0.61 | 0.71 | 0.80 |
-| Collatz steps up to 40 | 0.71 | 0.90 | 0.83 | 1.03 | 1.13 |
-| A small interpreter | 0.63 | 0.76 | 0.56 | 0.53 | 1.52 |
+| Recursive quicksort, 128 words | 0.61 | 0.77 | 0.61 | 0.71 | 0.75 |
+| Collatz steps up to 40 | 0.71 | 0.90 | 0.83 | 1.03 | 1.05 |
+| A small interpreter | 0.63 | 0.76 | 0.56 | 0.53 | 1.44 |
 
 **Deeper.** The seven-stage core does less per cycle: a wrong branch guess costs four cycles instead of two,
 and an instruction that needs a load straight away waits two cycles instead of one. Its clock more than makes
@@ -117,19 +118,18 @@ superscalar processors: checking and forwarding between two lanes is expensive, 
 two independent instructions every cycle. These benchmarks are not arranged for it either: a compiler
 that knew this core would move instructions apart so that more of them pair.
 
-**Out of order.** Over the first five benchmarks this core does 2.93 times the work per cycle of the simplest one,
-and about twice that of the dual-issue one. It gains most where there is work that does not depend on the rest, even
+**Out of order.** Over the first five benchmarks this core does 2.83 times the work per cycle of the simplest one,
+and twice that of the dual-issue one. It gains most where there is work that does not depend on the rest, even
 if it is far away. It gains nothing on CRC-32: every bit depends on the one before, and a quarter of the branches
-are guessed wrong, because they depend on random data. Its branch history predictor makes the interpreter 3.4 times
-as fast. Fibonacci can go two ways: the predictor settles on 3% or on 6% wrong guesses, depending on tiny
-differences in timing, and that makes its IPC 1.86 or 1.62.
+are guessed wrong, because they depend on random data. Its branch history predictor is what makes the interpreter so
+fast: 2% of the branches there are guessed wrong, against 30% in the other cores.
 
-It fits on no ECP5: the largest has 83,640 LUTs. For a Xilinx 7-series part, Yosys counts about 65,000 six-input
-LUTs plus 8,100 used as small memories, so it needs something like an Artix-7 200T. Most of it is the integer queue
-and the physical register file. A version with much smaller queues, which does fit, reaches about 22 MHz on an ECP5
-before wiring, and the full one would be slower. So on this kind of FPGA it would get through less per second than
-the dual-issue core: at best 2.1 on the scale of the table, against 2.7. That is the other half of the lesson:
-queues that look at everything at once are cheap in a chip made for them, and expensive in an FPGA.
+It fits on no ECP5. For a Xilinx 7-series part, Yosys counts about 39,400 six-input LUTs plus 6,000 used as small
+memories, so it needs something like an Artix-7 200T. The medium version has half the queues, and shows what clock
+to expect. Its 28 MHz is an estimate after placement: it fills 86% of the chip, and wiring it did not finish. It does
+70% more per cycle than the dual-issue core, but its clock is less than half as fast, so it gets through less per
+second, at about seven times the size. Most of a cycle goes into wiring, not logic. That is the other half of the
+lesson: a wide core connects everything with everything, which is cheap in a chip made for it, and expensive in an FPGA.
 
 Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes a few minutes):
 

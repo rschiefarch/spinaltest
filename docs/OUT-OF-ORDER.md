@@ -4,12 +4,12 @@ RV32IM + Zicsr, machine mode, like the other cores. Four instructions are fetche
 cycle; up to six start executing. Code: `hw/spinal/riscv/cpu/ooo`. Sizes: `OooConfig` in `Types.scala`.
 
 ```
- in order:      Fetch 1 -> Fetch 2 -> [queue] -> Decode -> Rename/Dispatch
-                                                              |
- any order:        +------------------+---------------------+-+
+ in order:      Fetch 1 -> Fetch 2 -> [queue] -> Decode -> Rename -> Dispatch
+                                                                 |
+ any order:        +------------------+---------------------+----+
                    v                  v                     v
-             integer queue        long queue          memory queue
-             4 per cycle          1 per cycle         1 per cycle
+             4 integer queues     long queue          memory queue
+             1 per cycle each     1 per cycle         1 per cycle
                    |                  |                     |
               Read registers     Read registers        Read registers
                    |                  |                     |
@@ -41,6 +41,15 @@ Within R itself its late effects are harmless, except that it must not commit: a
 the branch may already be complete.
 Two causes: a wrong guess (kills younger than the branch) and Commit (`everything`: trap, interrupt, CSR
 access, MRET, refetch). If both want R at once, `everything` wins.
+A wrong branch is recovered from before Commit can see that it is done (see "Look ahead" below), so Commit never has an
+instruction in its hands that is being killed by a branch. An assertion in `ReorderBuffer` watches over that.
+
+**Room.** Whether a block has room for a group (`canAccept`) is worked out in the cycle before (`Room.nextCycle`), and does not
+count what leaves meanwhile. So the answer comes from a register, and is sometimes "no" one cycle too long.
+
+**Rename never waits for Dispatch directly.** Dispatch knows late whether it can move. If it cannot, the group that Rename
+is sending goes into `spare`, and Rename stops one cycle later. Otherwise one signal would have to stop
+about a thousand registers in the same cycle.
 
 **Wakeup.** `wakeup(p)` in cycle T promises that p's value is on a write port of the physical register file in cycle
 T+2 or earlier. An instruction waiting for p can be selected from T+1, reads registers in T+2, executes in T+3.
@@ -49,8 +58,13 @@ network. An ALU instruction selected in T wakes its dependents in T: it reads in
 So dependent ALU instructions run in consecutive cycles.
 
 **CSR, ECALL, EBREAK, MRET, FENCE, WFI and illegal instructions** are never issued. They enter the reorder buffer
-already complete, and Commit does the work when they are the oldest. A CSR instruction reads its rs1 from the
-physical register file then. After every CSR instruction and MRET, Commit recovers with `everything`.
+already complete, and Commit does the work when they are the oldest. That takes three cycles: wait until all stores are
+gone, read rs1, do the work. After every CSR instruction and MRET, Commit recovers with `everything`. So whatever is
+younger is lost anyway, and a CSR instruction may simply take the multiplier's register read port, and in the
+cycle of the flush its write port.
+
+**Shared result port.** Long results use the first integer port's wakeup and register write port. A long wakeup in T
+stops that port from issuing in T, and so keeps the write port free in T+2.
 
 **After `everything`** nothing is in flight, so every mapped physical register holds its value: all are ready.
 
@@ -73,7 +87,9 @@ The bus command may change or be withdrawn while `ready` is low.
 | `Renamer` | `Renamer.scala` | register map, free list, checkpoints, committed map |
 | `ReadyTable` | `ReadyTable.scala` | which physical registers have, or are about to have, their value |
 | `PhysicalRegisterFile` | `PhysicalRegisterFile.scala` | values; reads see same-cycle writes |
-| `IssueQueue` | `IssueQueue.scala` | wait for operands, pick the oldest ready |
+| `IssueQueue` | `IssueQueue.scala` | wait for operands, pick the oldest ready; up to four in |
+| `PortQueue` | `PortQueue.scala` | the same, for one integer port: one in, one out |
+| `PayloadStore` | `PortQueue.scala` | what waiting loads and stores carry along, in memories instead of registers |
 | `LongLatencyUnit` | `LongLatencyUnit.scala` | pipelined multiplier, iterative divider |
 | `LoadStoreUnit` | `LoadStoreUnit.scala` | load queue, store queue, forwarding, order violations |
 | `ReorderBuffer` | `ReorderBuffer.scala` | program order, commit, traps, CSRs |
@@ -100,6 +116,11 @@ guesses, like the return stack's pointer: every instruction carries the history 
 `recover` brings the right one. (After a flush by Commit it starts at 0.) Each slot has two
 tables, looked up with the address mixed with the last 3 jumps, and with all 12. The branch table still says that there
 is a branch and where it goes; the history tables only say whether it jumps this time.
+
+**Second thoughts.** The history tables take too long to have a say in the first guess, which comes from the branch tables
+alone. Their answer is used one cycle later, when the block is in Fetch 2. If it differs, Fetch goes the other way and
+drops the one block that it has fetched meanwhile.
+
 Everything here is a hint. A mistake in it costs time, never a wrong result.
 
 **Saved per checkpoint.** Only a wrong guess needs the old stack entry and history, so after Dispatch they are in a small
@@ -133,6 +154,22 @@ pointer back returns the registers. Commits can happen in the same cycle as a re
 ### PhysicalRegisterFile(config, readPorts, writePorts)
 
     writes Vec slave Flow(PhysicalWrite); index Vec in Physical; value Vec out Bits
+
+### PortQueue(config, payloadType, entries, wakeupPorts)
+
+    enqueue   slave Flow {waiting: {tag, rd, rs1, rs2}, rs1Ready, rs2Ready, payload}    only when hasRoom
+    hasRoom   out Bool                       from registers only
+    wakeup    Vec(n) slave Flow(Physical)
+    mayIssue  in Bool
+    issue     master Flow {tag, rd, rs1, rs2}
+    payload   out                            of what was issued in the previous cycle
+    recover   in Recover
+
+There are four, one for each integer port. Rename deals the integer instructions of a group out to them in turn, so no queue
+ever gets two at once. A branch or jump must go to the last one, and swaps places with whichever was to go there.
+One queue for all four ports has to compare every entry with every other, choose four times in a row,
+and carry each payload to every port. Four small ones are far smaller. The price is that an instruction may wait
+while another port has nothing to do, but in the benchmarks that makes no difference.
 
 ### IssueQueue(config, payloadType, entries, ports, wakeupPorts)
 
@@ -192,8 +229,8 @@ Contains the `CsrFile`.
     violation  slave Flow(Tag)
     commit     Vec(4) master Flow(CommitRename)
     commitLoads, commitStores  out UInt(3 bits)
-    csrSource  out Physical; csrOperand in Bits(32)      register file read port
-    csrResult  master Flow(PhysicalWrite)                in the commit cycle
+    csrSource  out Physical; csrReads out Bool; csrOperand in Bits(32)      borrows a register file read port
+    csrResult  master Flow(PhysicalWrite)                in the cycle after the commit, which is that of the flush
     trace      Vec(4) out {valid, pc, instruction, writesRd, rd, physical}   the core reads the value for it
     flush      out Recover                   from a register, always `everything`
     recover    in Recover                    the merged one, including flush
@@ -205,7 +242,9 @@ Contains the `CsrFile`.
 RobEntry: pc, instruction, rd, writesRd, physical, previous, usesCheckpoint, isLoad, isStore, isCsr, csrIsWrite, isMret,
 rs1Physical, refetchAfter, stackPointer, complete, exception, exceptionCode, exceptionValue.
 
-Commit uses registered state only, so an instruction completed in T can finish from T+1. In each cycle, the
+**Look ahead.** Looking up the four oldest instructions, and deciding which of them finish, takes two cycles. The lookup is
+for the next cycle, so it covers eight, and which four of them are needed is known at its end. So an instruction
+completed in T can finish from T+2. In each cycle, the
 oldest instructions finish, up to four, stopping before the first that is not complete. Alone in slot 0 only: a
 trap, a violation (refetch the load itself), a CSR instruction, MRET. A `refetchAfter` instruction ends its group.
 An interrupt is noticed one cycle before it is taken (as in the dual-issue core, and with its cause kept), is taken

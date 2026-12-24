@@ -10,6 +10,7 @@ import spinal.lib._
   *                       done early, or for nothing. Everything else is treated as a device.
   * @param historyEntries of each of the two branch history tables; 0 for none
   * @param speculateLoads let a load run before the addresses of all older stores are known
+  * @param integerQueueEntries of the four queues of the integer ports together
   */
 case class OooConfig(
     robEntries: Int = 64,
@@ -29,6 +30,7 @@ case class OooConfig(
 ) {
   require(Seq(robEntries, checkpoints, loadQueueEntries, storeQueueEntries, fetchQueueEntries, predictorEntries,
     returnStackDepth).forall(isPow2(_)), "these sizes must be powers of two")
+  require(integerQueueEntries % OooConfig.WIDTH == 0 && integerQueueEntries >= 2 * OooConfig.WIDTH)
   require(physicalRegisters > 32 + OooConfig.WIDTH)
 
   /** Instructions fetched, renamed and finished per cycle. */
@@ -53,6 +55,23 @@ object OooConfig {
   val WIDTH = 4
 }
 
+object Room {
+  /** Will there be room for `most` more next cycle? Known at the start of that cycle, so that the question whether
+    * a group can move, which goes back through many blocks, starts early.
+    *
+    * Places that become free now are not counted yet, which is on the safe side.
+    *
+    * @param used   how many places are taken now
+    * @param count  how many the group wants that is here now. Known early.
+    * @param enters whether that group enters now. Known late, so both answers are worked out beforehand.
+    */
+  def nextCycle(used: UInt, places: Int, most: Int, count: UInt, enters: Bool): Bool = {
+    val ifNot = used <= places - most
+    val ifSo  = used +^ count <= places - most
+    RegNext(enters ? ifSo | ifNot, init = False)
+  }
+}
+
 /** Positions in a circular queue carry one extra bit, which flips each time round. Then two
   * live positions can be compared without knowing where the queue starts.
   */
@@ -70,9 +89,23 @@ case class Fetched(c: OooConfig) extends Bundle {
   val instruction  = Bits(32 bits)
   val guessedNext  = UInt(32 bits)
   val guessedTaken = Bool()              // guessedNext is not simply pc + 4
+  val isTransfer   = Bool()              // a valid branch or jump
   val stackPointer = UInt(c.stackBits bits) // the return stack's pointer before this instruction...
   val stackTop     = UInt(32 bits)          // ...and the address it pointed at
   val history      = UInt(BranchHistory.BITS bits) // how Fetch got here
+}
+
+object Transfer {
+  /** Is this a valid branch or jump? Decode needs to know quickly, so this is found out before the queue. */
+  def isOne(instruction: Bits): Bool = {
+    val funct3 = instruction(14 downto 12)
+    instruction(6 downto 0).mux(
+      B"1101111" -> True,                      // JAL
+      B"1100111" -> (funct3 === 0),            // JALR
+      B"1100011" -> (funct3(2 downto 1) =/= 1), // branches
+      default    -> False
+    )
+  }
 }
 
 /** Throw away wrong work, and continue at `pc`. Comes from a register; valid for one cycle.

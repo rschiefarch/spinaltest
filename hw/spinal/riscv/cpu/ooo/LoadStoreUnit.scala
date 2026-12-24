@@ -111,13 +111,27 @@ class LoadStoreUnit(config: OooConfig, waitTableEntries: Int = 64, waitTableLife
     */
   private def isBefore(store: UInt, position: UInt): Bool = (store - position).msb
 
-  /** The first set bit from entry `start` on, going round. The result has one bit set, or none. */
-  private def firstFrom(start: UInt, bits: Vec[Bool]): Bits =
-    OHMasking.first(bits.asBits.rotateRight(start)).rotateLeft(start)
+  /** The same for the store in entry `i`. Its position is `i` with a wrap bit in front, so instead of a subtraction, one
+    * comparison with a constant is enough. If the wrap bits differ, the store is a round behind, or ahead.
+    */
+  private def isBefore(i: Int, position: UInt): Bool =
+    (U(i, position.getWidth - 1 bits) < entry(position)) === (stores.position(i).msb === position.msb)
+
+  /** The first set bit from entry `start` on, going round. The result has one bit set, or none.
+    *
+    * Going round means: if there is none from `start` to the end, take the first of all. That is quicker than
+    * rotating everything, so that `start` comes first, and rotating it back afterwards.
+    */
+  private def firstFrom(start: UInt, bits: Vec[Bool]): Bits = {
+    val fromStart = Vec(bits.zipWithIndex.map { case (bit, i) => bit && U(i, start.getWidth bits) >= start }).asBits
+    fromStart.orR ? OHMasking.first(fromStart) | OHMasking.first(bits.asBits)
+  }
 
   /** The last set bit before entry `end`, going round. */
-  private def lastBefore(end: UInt, bits: Vec[Bool]): Bits =
-    OHMasking.last(bits.asBits.rotateRight(end)).rotateLeft(end)
+  private def lastBefore(end: UInt, bits: Vec[Bool]): Bits = {
+    val beforeEnd = Vec(bits.zipWithIndex.map { case (bit, i) => bit && U(i, end.getWidth bits) < end }).asBits
+    beforeEnd.orR ? OHMasking.last(beforeEnd) | OHMasking.last(bits.asBits)
+  }
 
   /** Which entries are the first `count` from `start` on? */
   private def firstEntries(entries: Int, start: UInt, count: UInt): Seq[Bool] =
@@ -185,7 +199,8 @@ class LoadStoreUnit(config: OooConfig, waitTableEntries: Int = 64, waitTableLife
     val isStore = io.allocate.toSeq.map(a => a.valid && a.isStore)
 
     // The queues hold tail - head entries. The group may need four.
-    io.canAccept := (loads.tail - loads.head) <= LOADS - WIDTH && (stores.tail - stores.drain) <= STORES - WIDTH
+    io.canAccept := Room.nextCycle(loads.tail - loads.head, LOADS, WIDTH, CountOne(isLoad), io.fire) &&
+      Room.nextCycle(stores.tail - stores.drain, STORES, WIDTH, CountOne(isStore), io.fire)
 
     /** The position after the first `slots` of the group. */
     private def after(tail: UInt, uses: Seq[Bool], slots: Int): UInt =
@@ -275,12 +290,13 @@ class LoadStoreUnit(config: OooConfig, waitTableEntries: Int = 64, waitTableLife
 
     // Of the older stores that write any of its bytes, only the youngest matters.
     val overlaps = Vec((0 until STORES).map { i =>
-      stores.valid(i) && stores.known(i) && isBefore(stores.position(i), load.position) &&
+      stores.valid(i) && stores.known(i) && isBefore(i, load.position) &&
       sameWord(stores.address(i), load.address) && (stores.mask(i) & mask) =/= 0
     })
     val nearest       = lastBefore(entry(load.position), overlaps)
     val anyOverlap    = overlaps.orR
-    val hasAllBytes   = (mask & ~MuxOH(nearest, stores.mask)) === 0
+    val covers        = Vec(stores.mask.map(m => (mask & ~m) === 0)).asBits // it writes all bytes of the load
+    val hasAllBytes   = (nearest & covers).orR
     val storePosition = MuxOH(nearest, stores.position)
     val storeData     = MuxOH(nearest, stores.data)
 

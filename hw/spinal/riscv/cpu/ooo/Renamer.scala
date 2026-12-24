@@ -93,9 +93,11 @@ class Renamer(c: OooConfig) extends Component {
   private val nextCheckpoint   = RegInit(U(0, c.checkpointBits + 1 bits))
   private val oldestCheckpoint = RegInit(U(0, c.checkpointBits + 1 bits))
 
-  private val freeCount       = committedRead + FREE - read
   private val checkpointsUsed = nextCheckpoint - oldestCheckpoint
-  io.canAccept  := freeCount >= c.width && checkpointsUsed =/= c.checkpoints
+  private val wantsRegisters  = CountOne(io.request.map(r => r.valid && r.writesRd))
+  private val wantsCheckpoint = io.request.map(r => r.valid && r.needsCheckpoint).orR.asUInt
+  io.canAccept  := Room.nextCycle(read - committedRead, FREE, c.width, wantsRegisters, io.fire) &&
+    Room.nextCycle(checkpointsUsed, c.checkpoints, 1, wantsCheckpoint, io.fire)
   io.checkpoint := nextCheckpoint.resized
 
   private val rename = new Area {
