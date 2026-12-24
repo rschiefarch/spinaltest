@@ -73,17 +73,18 @@ same with exceptions, interrupts and CSR instructions, and also compares every a
 
 ## Performance
 
-Measured on 2026-12-23. Clock and size are for the whole chip on a Lattice ECP5 (LFE5U-25F, speed
+Measured on 2026-12-24. Clock and size are for the whole chip on a Lattice ECP5 (LFE5U-25F, speed
 grade 6) with Yosys 0.52 and nextpnr 0.9: the median of three placements, estimated by the tools and
 not tried on a board. Speed is work per cycle times clock, averaged over the benchmarks.
 
 | Version | Max clock | LUTs | Flip-flops | Work per cycle | Speed |
 |---|---|---|---|---|---|
-| 5-stage, no predictor | 31.6 MHz | 5207 | 1444 | 1.00 | 1.00 |
-| 5-stage, branch table only | 32.1 MHz | 5867 | 1485 | 1.26 | 1.28 |
-| 5-stage | 32.9 MHz | 5932 | 1492 | 1.29 | 1.34 |
-| 7-stage | 70.5 MHz | 6303 | 1942 | 1.11 | 2.48 |
-| **Dual-issue** | 57.9 MHz | 10241 | 2779 | 1.41 | **2.58** |
+| 5-stage, no predictor | 31.7 MHz | 5046 | 1446 | 1.00 | 1.00 |
+| 5-stage, branch table only | 30.0 MHz | 5647 | 1487 | 1.26 | 1.19 |
+| 5-stage | 31.7 MHz | 5815 | 1494 | 1.29 | 1.29 |
+| 7-stage | 70.9 MHz | 6221 | 1944 | 1.11 | 2.48 |
+| **Dual-issue** | 60.9 MHz | 10165 | 2781 | 1.41 | **2.71** |
+| Out-of-order | see below | about 122,000 | 15,989 | **2.93** | see below |
 
 The FPGA has 24,288 LUTs. Each version also uses 16 block RAMs and 4 multipliers. Placement is partly
 random: single runs of one version differ by up to 10%, so treat small differences with care.
@@ -94,32 +95,41 @@ out-of-order.
 | Benchmark | 5-stage, no predictor | 5-stage | 7-stage | Dual-issue | Out-of-order |
 |---|---|---|---|---|---|
 | Sum of 1000 words | 0.57 | 0.80 | 0.67 | 1.00 | 3.99 |
-| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 | 0.93 | 1.68 |
+| Insertion sort, 64 words | 0.62 | 0.81 | 0.69 | 0.93 | 1.70 |
 | CRC-32, bit by bit | 0.66 | 0.82 | 0.69 | 0.79 | 0.79 |
 | 10x10 matrix multiply | 0.60 | 0.70 | 0.63 | 0.77 | 2.33 |
-| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 | 0.94 | 1.86 |
+| Recursive fibonacci(14) | 0.68 | 0.91 | 0.81 | 0.94 | 1.62 |
 | Four independent hashes | 0.90 | 1.00 | 1.00 | 1.99 | 3.56 |
 | Divisions with other work | 0.44 | 0.45 | 0.45 | 0.51 | 0.82 |
 | Unrolled copy and sum | 0.88 | 1.00 | 0.99 | 1.35 | 1.90 |
-| Recursive quicksort, 128 words | 0.61 | 0.77 | 0.61 | 0.71 | 0.79 |
-| Collatz steps up to 40 | 0.71 | 0.90 | 0.83 | 1.03 | 1.12 |
-| A small interpreter | 0.63 | 0.76 | 0.56 | 0.53 | 1.58 |
+| Recursive quicksort, 128 words | 0.61 | 0.77 | 0.61 | 0.71 | 0.80 |
+| Collatz steps up to 40 | 0.71 | 0.90 | 0.83 | 1.03 | 1.13 |
+| A small interpreter | 0.63 | 0.76 | 0.56 | 0.53 | 1.52 |
 
 **Deeper.** The seven-stage core does less per cycle: a wrong branch guess costs four cycles instead of two,
 and an instruction that needs a load straight away waits two cycles instead of one. Its clock more than makes
 up for that. In the five-stage core the slowest path runs from RAM through Execute to the next fetch, all in
 one cycle. In the seven-stage core it is only the RAM read and picking out the bytes.
 
-**Wider.** The dual-issue core does 27% more per cycle than the seven-stage one, but its clock is 18% lower. So
-it is only about 4% faster, which is within the noise, for 62% more LUTs. That is the usual lesson about
+**Wider.** The dual-issue core does 27% more per cycle than the seven-stage one, but its clock is 14% lower. So
+it is only about 9% faster, which is hardly more than the noise, for 63% more LUTs. That is the usual lesson about
 superscalar processors: checking and forwarding between two lanes is expensive, and real programs rarely offer
 two independent instructions every cycle. These benchmarks are not arranged for it either: a compiler
 that knew this core would move instructions apart so that more of them pair.
 
-**Out of order.** Over the first five benchmarks this core does 3.00 times the work per cycle of the simplest one, and more than
-twice that of the dual-issue one. It gains most where there is work that does not depend on the rest, even if it is far
-away. It gains nothing on CRC-32: every bit depends on the one before, and a quarter of the branches are guessed wrong,
-because they depend on random data. Its branch history predictor makes the interpreter 3.5 times as fast.
+**Out of order.** Over the first five benchmarks this core does 2.93 times the work per cycle of the simplest one,
+and about twice that of the dual-issue one. It gains most where there is work that does not depend on the rest, even
+if it is far away. It gains nothing on CRC-32: every bit depends on the one before, and a quarter of the branches
+are guessed wrong, because they depend on random data. Its branch history predictor makes the interpreter 3.4 times
+as fast. Fibonacci can go two ways: the predictor settles on 3% or on 6% wrong guesses, depending on tiny
+differences in timing, and that makes its IPC 1.86 or 1.62.
+
+It fits on no ECP5: the largest has 83,640 LUTs. For a Xilinx 7-series part, Yosys counts about 65,000 six-input
+LUTs plus 8,100 used as small memories, so it needs something like an Artix-7 200T. Most of it is the integer queue
+and the physical register file. A version with much smaller queues, which does fit, reaches about 22 MHz on an ECP5
+before wiring, and the full one would be slower. So on this kind of FPGA it would get through less per second than
+the dual-issue core: at best 2.1 on the scale of the table, against 2.7. That is the other half of the lesson:
+queues that look at everything at once are cheap in a chip made for them, and expensive in an FPGA.
 
 Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes a few minutes):
 

@@ -38,6 +38,8 @@
 - 2026-12-24: The sizes in `OooConfig` (64 instructions in flight, 96 physical registers, queues of 8 to 32) are
   usual for a core of this width, not tuned. A group of four only enters when each queue has room for four,
   whatever the group holds. So very small queues are slower than they look.
+- 2026-12-24: Vivado is not installed here, so size and clock come from Yosys and nextpnr. The clock of the out-of-order core is
+  an estimate after placement, for a version with small queues: wiring it did not finish.
 - 2026-12-24: Size and clock speed were not a goal for the out-of-order core. The owner asked for the best design to learn from,
   on whatever FPGA it needs.
 - 2026-12-24: Loads run before older stores whose addresses are not known yet. One that turns out wrong is done again, and a

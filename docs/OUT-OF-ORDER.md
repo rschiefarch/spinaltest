@@ -210,7 +210,8 @@ oldest instructions finish, up to four, stopping before the first that is not co
 trap, a violation (refetch the load itself), a CSR instruction, MRET. A `refetchAfter` instruction ends its group.
 An interrupt is noticed one cycle before it is taken (as in the dual-issue core, and with its cause kept), is taken
 between instructions, before the oldest unfinished one (so the buffer must not be empty), and never while `deviceGo` is
-high. What was noticed is forgotten when a CSR write, trap or MRET changes whether interrupts are on.
+high. After MRET, an interrupt that is not waiting yet lets one instruction finish first (`CsrFile`), or a fast timer could
+restart a division for ever. What was noticed is forgotten when a CSR write, trap or MRET changes whether interrupts are on.
 `minstret` as seen by a CSR read counts exactly the instructions before it. Nothing commits in the cycle in which
 `flush` is valid.
 
