@@ -32,7 +32,16 @@ object Csr {
   private val all = Seq(MSTATUS, MISA, MIE, MTVEC, MSCRATCH, MEPC, MCAUSE, MTVAL, MIP, MCYCLE, MINSTRET, MCYCLEH,
     MINSTRETH, CYCLE, INSTRET, CYCLEH, INSTRETH, MVENDORID, MARCHID, MIMPID, MHARTID)
 
-  def exists(address: UInt): Bool     = all.map(address === _).reduce(_ || _)
+  /** Registers that the specification demands, but that may always be 0: more counters (mhpmcounter3 to 31, their upper
+    * halves, and mhpmevent3 to 31, which say what they count), mstatush and mconfigptr.
+    */
+  private def isZero(address: UInt): Bool = {
+    val group     = address(11 downto 5)
+    val isCounter = (group === (0xb00 >> 5) || group === (0xb80 >> 5) || group === (0x320 >> 5)) && address(4 downto 0) >= 3
+    isCounter || address === 0x310 || address === 0xf15
+  }
+
+  def exists(address: UInt): Bool     = all.map(address === _).reduce(_ || _) || isZero(address)
   def isFloat(address: UInt): Bool    = address === FFLAGS || address === FRM || address === FCSR
   def isReadOnly(address: UInt): Bool = address(11 downto 10) === 3
 }

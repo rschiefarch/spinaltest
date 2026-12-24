@@ -67,7 +67,9 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
   }
 
   private val csrs = Set(0x300, 0x301, 0x304, 0x305, 0x340, 0x341, 0x342, 0x343, 0x344, 0xb00, 0xb02, 0xb80, 0xb82,
-    0xc00, 0xc02, 0xc80, 0xc82, 0xf11, 0xf12, 0xf13, 0xf14)
+    0xc00, 0xc02, 0xc80, 0xc82, 0xf11, 0xf12, 0xf13, 0xf14) ++ zero
+  /** They exist, and that is all. */
+  private def zero = (3 to 31).flatMap(i => Seq(0xb00 + i, 0xb80 + i, 0x320 + i)) ++ Seq(0x310, 0xf15)
 
   private def b(v: Boolean, bit: Int) = if (v) 1 << bit else 0
 
@@ -86,6 +88,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
     case 0xb02 | 0xc02 => minstret.toInt
     case 0xb82 | 0xc82 => (minstret >>> 32).toInt
     case 0xf11 | 0xf12 | 0xf13 | 0xf14 => 0
+    case _ if zero.contains(a) => 0
     case _ => // mip, mcycle: depend on timing
       require(rd == 0, f"model: read of timing-dependent CSR $a%03x at $pc%08x")
       0
