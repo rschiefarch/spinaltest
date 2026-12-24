@@ -39,20 +39,22 @@ class HalfwordQueue(depth: Int) extends Component {
     val last  = in UInt (2 bits) // ...to last
     val heads = out Vec (Halfword(), 4) // the oldest first. How many of them exist follows from:
     val count = out UInt (log2Up(depth + 1) bits)
-    val pop   = in UInt (3 bits)
+    val pop   = in Vec (Bool(), 4) // which of the heads to remove: the first few
     val flush = in Bool ()
   }
 
   private val rowBits = log2Up(depth / 4)
 
-  /** One end of the queue: a position, split into a row for each bank and the bank that is first. */
-  private class End(moves: UInt) {
+  /** One end of the queue: a position, split into a row for each bank and the bank that is first. `moves` says of the
+    * next four positions whether they are used, so this needs no arithmetic.
+    */
+  private class End(moves: Vec[Bool]) {
     val bank = RegInit(U(0, 2 bits))
     val rows = Vec.fill(4)(RegInit(U(0, rowBits bits)))
     // How far each bank is from the first one.
     val distance = Vec((0 until 4).map(b => U(b, 2 bits) - bank))
-    val used     = Vec(distance.map(_ < moves))
-    bank := bank + moves.resize(2 bits)
+    val used     = Vec(distance.map(moves(_)))
+    bank := bank + HalfwordQueue.count(moves).resize(2 bits)
     for (b <- 0 until 4) when(used(b)) { rows(b) := rows(b) + 1 }
     when(io.flush) {
       bank := 0
@@ -60,7 +62,7 @@ class HalfwordQueue(depth: Int) extends Component {
     }
   }
 
-  private val pushed = io.push.valid ? (U(1, 3 bits) + io.last - io.first) | U(0, 3 bits)
+  private val pushed = Vec((0 until 4).map(i => io.push.valid && io.last - io.first >= i))
   private val write  = new End(pushed)
   private val read   = new End(io.pop)
   private val banks  = Seq.fill(4)(Mem(Halfword(), depth / 4))
@@ -71,9 +73,15 @@ class HalfwordQueue(depth: Int) extends Component {
   for (i <- 0 until 4) io.heads(i) := outputs(read.bank + i)
 
   private val count = RegInit(U(0, log2Up(depth + 1) bits))
-  count := count + pushed - io.pop
+  count := count + HalfwordQueue.count(pushed) - HalfwordQueue.count(io.pop)
   when(io.flush) { count := 0 }
   io.count := count
+}
+
+object HalfwordQueue {
+  /** How many are set, if they are the first few of four. */
+  def count(first: Vec[Bool]): UInt =
+    (first(3) ## (first(1) && !first(3)) ## ((first(0) && !first(1)) || (first(2) && !first(3)))).asUInt
 }
 
 /** Where Fetch went after the branches that it guessed to be taken.
@@ -347,7 +355,6 @@ class DualFetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth
       val high   = later ? halfwords.io.heads(at + 2) | halfwords.io.heads(at + 1)
       val broken = low.long && low.jumps
       val jumps  = low.jumps || (low.long && high.jumps)
-      val length = low.long ? U(2, 2 bits) | U(1, 2 bits)
 
       val expander = new Expander
       expander.io.compressed := low.bits
@@ -356,14 +363,19 @@ class DualFetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth
     val first  = new Cut(False, 0)
     val second = new Cut(first.low.long, 1)
 
-    val room       = instructions.io.count <= INSTRUCTIONS - 2
-    val firstFits  = count >= first.length || (first.broken && count =/= 0)
-    val total      = first.length +^ second.length
+    // The rest decides how far the queue moves, and so what is at its head in the next cycle. So it has to be quick.
+    val room   = instructions.io.count <= INSTRUCTIONS - 2
+    val exists = Vec((0 until 4).map(i => count > i)) // of the halfwords at the head
+    val long   = first.low.long
+    val firstFits  = exists(0) && (exists(1) || !long || first.broken)
+    val secondFits = second.low.long ? (long ? exists(3) | exists(2)) | (long ? exists(2) | exists(1))
     // One guess at a time, and a broken instruction only as the first.
-    val secondFits = count >= total && !first.broken && !second.broken && !(first.jumps && second.jumps)
-
-    val gives = Vec(room && firstFits, room && firstFits && secondFits)
-    halfwords.io.pop := gives(1) ? total | (gives(0) ? (first.broken ? U(1, 3 bits) | first.length.resize(3 bits)) | U(0, 3 bits))
+    val gives = Vec(room && firstFits,
+      room && secondFits && !first.broken && !second.broken && !(first.jumps && second.jumps))
+    halfwords.io.pop(0) := gives(0)
+    halfwords.io.pop(1) := (gives(0) && long && !first.broken) || gives(1)
+    halfwords.io.pop(2) := gives(1) && (long || second.low.long)
+    halfwords.io.pop(3) := gives(1) && long && second.low.long
 
     val secondPc = first.jumps ? target | (pc + (first.low.long ? U(4) | U(2)))
     when(gives(0)) { pc := secondPc }
