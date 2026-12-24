@@ -6,11 +6,12 @@ case class Retired(pc: Long, write: Option[(Int, Long)]) {
     f"pc=$pc%08x " + write.map { case (rd, value) => f"x$rd=$value%08x" }.getOrElse("no register write")
 }
 
-/** A plain software RV32IM interpreter, one instruction at a time.
+/** A plain software RISC-V interpreter, one instruction at a time.
   *
   * It shares no code with the hardware, so a mistake would have to be made twice,
   * independently, to go unnoticed. No CSRs or traps: other tests cover those.
-  * It always understands compressed instructions; and bit manipulation; whether a program has any is up to the program.
+  * It always understands compressed instructions and bit manipulation: whether there are any is up to the program.
+  * Floating point is left to [[TrapModel]].
   */
 class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
   private val ram  = new Array[Byte](ramBytes)

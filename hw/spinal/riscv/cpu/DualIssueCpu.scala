@@ -69,16 +69,18 @@ object IssueFacts {
   }
 }
 
-/** An in-order RV32IM processor that can start two instructions per cycle.
+/** An in-order processor that can start two instructions per cycle: RV32IM with compressed instructions, and if wanted bit
+  * manipulation (Zba and Zbb) and single-precision floating point.
   *
-  * Read [[SevenStageCpu]] first. Two things are different. There is one more stage:
+  * Read [[SevenStageCpu]] first. Two things are different. It has more stages:
   *
   * {{{
   *   Fetch 1 -> Fetch 2 -> [queue] -> Align -> [queue] -> Decode -> Issue -> Execute -> Memory 1 -> Memory 2 -> Writeback
   * }}}
   *
-  * Choosing which instructions may go is slow, so it has a stage of its own, Issue, which
-  * works on instructions that are already decoded. A wrong branch guess costs six cycles.
+  * Align finds out where instructions begin, as they can have two bytes or four, and turns the short ones into ordinary ones.
+  * Choosing which instructions may go is slow, so it has a stage of its own, Issue. Decode only works out the few facts
+  * that this choice needs. A wrong branch guess costs six cycles.
   *
   * A load reads RAM straight from Execute, before anyone knows whether it is allowed, or whether the address is RAM at
   * all: reading does no harm. So the word arrives in Memory 1, and an instruction that needs it
@@ -101,10 +103,15 @@ object IssueFacts {
   *  - The second does not read what the first writes, and they write different registers.
   *  - They do not both need the memory port, the multiplier or the branch unit.
   *  - Neither is a division, CSR access, or anything else that is best left alone.
+  *  - The second does not use the floating-point registers.
   *
   * Traps stay precise. One in lane 0 also cancels lane 1, which is younger. After one in
   * lane 1, lane 0 still finishes. In the same way, a branch in lane 0 cancels lane 1 if the
   * guess was wrong, because then its partner came from the wrong place.
+  *
+  * Floating-point calculations run beside the pipeline: see [[FloatUnit]]. They cannot trap, so once one has left Memory 1
+  * it is certain to happen, and the pipeline goes on without it. Issue holds back an instruction that needs a
+  * floating-point register which is still to be written. Only loads and quick instructions pass on their result early.
   */
 class DualIssueCpu(
     resetVector: BigInt = 0, predictorEntries: Int = 32, returnStackDepth: Int = 8, historyEntries: Int = 256,

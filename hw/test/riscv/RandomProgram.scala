@@ -6,11 +6,6 @@ import riscv.software._
 
 import scala.util.Random
 
-/** Builds random but valid programs. Few registers and short branches are used on
-  * purpose: they make dependencies between neighbouring instructions, which is where
-  * pipelines go wrong. The whole program repeats a few times with changing data, so
-  * the branch predictor meets each branch again, and is sometimes wrong about it.
-  */
 /** What the generators of random programs share when there are extensions to use. */
 class ProgramVariant(seed: Int, extensions: Extensions) {
   private val random = new Random(seed * 104729 + 17)
@@ -127,6 +122,11 @@ class ProgramVariant(seed: Int, extensions: Extensions) {
   }
 }
 
+/** Builds random but valid programs. Few registers and short branches are used on
+  * purpose: they make dependencies between neighbouring instructions, which is where
+  * pipelines go wrong. The whole program repeats a few times with changing data, so
+  * the branch predictor meets each branch again, and is sometimes wrong about it.
+  */
 object RandomProgram {
   val DONE = 0x600d
   private val DATA = 0x3000 // well above the program
