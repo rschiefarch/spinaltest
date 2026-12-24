@@ -55,7 +55,8 @@ case class CommitTrace(c: OooConfig) extends Bundle {
   *  - Finish a CSR instruction or MRET, once it is the oldest.
   *  - Not finish the oldest instruction, but trap, take an interrupt before it, or fetch it again.
   *
-  * All but the first are followed by a `flush`: everything younger is thrown away. The flush comes from a register, one
+  * All but the first are followed by a `flush` (and the first too, if the last of them says that what follows it must be
+  * fetched again): everything younger is thrown away. The flush comes from a register, one
   * cycle later, and in that cycle nothing else happens here.
   *
   * In the cycle of a recovery after a wrong guess, the instructions behind the branch are still here, and may well be
@@ -291,6 +292,8 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
   // because of the look ahead, Commit sees that the branch is done only one cycle after that.
   assert(!(mayAct && io.recover.valid && !io.recover.everything && io.recover.kills(head)), "the oldest instruction was killed")
   for (s <- SLOTS) assert(!(finishes(s) && io.recover.kills(slots(s).tag)), "a killed instruction finished")
+  for (s <- SLOTS) assert(!(finishes(s) && count <= s), "an instruction finished that is not here")
+  assert(count <= c.robEntries, "more instructions entered than there is room for")
   head := head + finished
 
   for (s <- SLOTS) {

@@ -55,3 +55,29 @@ object CsrOperation {
 object Link {
   def isLink(register: UInt): Bool = register === 1 || register === 5
 }
+
+/** Is a + b, without its last carry, less than 2 to the power of `bits`? So: are all higher bits of the sum 0?
+  *
+  * The answer is there sooner than the sum. For if a bit of the sum is 0, the carry into it must be a xor b.
+  * And then the carry out of it is a or b, as going through the four cases shows. So each bit can
+  * check whether the carry it needs is the one that its neighbour gives, and no carry has to travel.
+  */
+object SumIsBelow {
+  def apply(a: Bits, b: Bits, bits: Int): Bool = {
+    val carryIn = (a(bits - 1 downto 0).asUInt +^ b(bits - 1 downto 0).asUInt).msb // only the low bits really add
+    val needed  = (a ^ b)(a.high downto bits)
+    val given   = (a | b)(a.high - 1 downto bits)
+    needed.dropLow(1) === given && needed.lsb === carryIn
+  }
+}
+
+/** Is a + b equal to `sum`? The answer is there sooner than the sum, for the same reason as in [[SumIsBelow]]: if it is
+  * equal, then a xor b xor sum is the carry into each bit, and the carry out follows from that.
+  */
+object SumEquals {
+  def apply(a: Bits, b: Bits, sum: Bits): Bool = {
+    val carryIn  = a ^ b ^ sum
+    val carryOut = (a & b) | ((a | b) & ~sum)
+    carryIn === (carryOut(carryOut.high - 1 downto 0) ## False)
+  }
+}

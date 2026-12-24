@@ -14,7 +14,7 @@ object SocBench {
   val fiveStageNoReturnStack = new SocBench("5-stage, table only", base.copy(returnStackDepth = 0))
   val fiveStage              = new SocBench("5-stage", base)
   val sevenStage             = new SocBench("7-stage", base.copy(pipeline = SevenStage))
-  val dualIssue              = new SocBench("dual-issue", base.copy(pipeline = DualIssue))
+  val dualIssue              = new SocBench("dual-issue", base.copy(pipeline = DualIssue()))
   val outOfOrder             = new SocBench("out-of-order", base.copy(pipeline = OutOfOrder()))
 
   /** The versions that every test runs on. */

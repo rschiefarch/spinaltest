@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds each CPU version for a Lattice ECP5 (LFE5U-25F, speed grade 6) and reports
 # its maximum clock and size. Placement is partly random, so each version is placed
-# three times: compare medians, not single runs.
+# eight times: compare medians, not single runs. SEEDS="1 2 3" is quicker, JOBS says how many run at once.
 #
 #   sbt "runMain riscv.GenerateTimingVariants" && scripts/timing.sh
 #
@@ -12,7 +12,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../build/timing"
 [ $# -gt 0 ] || set -- */
-seeds="${SEEDS:-1 2 3}"
+seeds="${SEEDS:-1 2 3 4 5 6 7 8}"
+at_once="${JOBS:-$(nproc)}"
 
 synthesise() {
   # Inside the folder, because the Verilog names its RAM contents by relative path.
@@ -24,11 +25,10 @@ place() {
     --freq 100 --timing-allow-fail $([ "${ROUTE:-yes}" = yes ] || echo --no-route) --seed "$2" --report "$1/report$2.json" >"$1/nextpnr$2.log" 2>&1
 }
 
-# `wait` alone would hide failures, so wait for each job by its id.
-wait_all() { for job in "$@"; do wait "$job"; done; }
-
-jobs=(); for v in "$@"; do synthesise "${v%/}" & jobs+=($!); done; wait_all "${jobs[@]}"
-jobs=(); for v in "$@"; do for s in $seeds; do place "${v%/}" "$s" & jobs+=($!); done; done; wait_all "${jobs[@]}"
+export -f synthesise place
+# xargs fails if any of its jobs does, and with `set -e` so does this script.
+for v in "$@"; do echo "${v%/}"; done | xargs -P "$at_once" -I{} bash -c 'synthesise {}'
+for v in "$@"; do for s in $seeds; do echo "${v%/} $s"; done; done | xargs -P "$at_once" -L1 bash -c 'place "$1" "$2"' _
 
 python3 - "$@" <<'PY'
 import glob, json, statistics, sys

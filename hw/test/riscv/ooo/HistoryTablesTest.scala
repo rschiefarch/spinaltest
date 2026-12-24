@@ -1,11 +1,11 @@
 package riscv.ooo
 
-import riscv.cpu.ooo._
+import riscv.cpu._
 import spinal.core.sim._
 
 import scala.util.Random
 
-/** What [[riscv.cpu.ooo.BranchHistory]] does, written for software. */
+/** What [[riscv.cpu.BranchHistory]] does, written for software. */
 object HistoryModel {
   private def mask(bits: Int): Long = (1L << bits) - 1
 

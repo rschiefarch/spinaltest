@@ -4,6 +4,7 @@ Writes, to /out/images, for each test
     <suite>/<name>.bin        what to load into RAM at address 0
     <suite>/<name>.expected   the signature it must leave in RAM, one word per line
                               (not for riscv-tests, which check themselves)
+    <suite>/<name>.expected-compressed   the same for a chip with compressed instructions, if that makes a difference
 and one line per test in `manifest`, which is written last.
 """
 import os, re, shutil, subprocess, time
@@ -22,11 +23,14 @@ GCC = [TOOL + "gcc", "-static", "-mcmodel=medany", "-fvisibility=hidden", "-nost
 # The expected results in the repository come from a machine with compressed instructions, where a jump to
 # an address that is not a multiple of 4 is allowed. On ours it must trap, so QEMU supplies these.
 FROM_QEMU = {f"misalign-{t}-01" for t in ("beq", "bge", "bgeu", "blt", "bltu", "bne", "jal")} | {"misalign2-jalr-01"}
-# One word there is a constant minus a code address, and QEMU's memory starts at 0x80000000 instead of 0.
+# One word there is a constant minus a code address (with compressed instructions, a difference of two), and QEMU's memory starts at 0x80000000 instead of 0.
 ADDRESS_WORDS = {"misalign-jal-01": [0]}
+# The group K is for cryptography. These are its instructions that Zbb has too.
+BIT_MANIPULATION = {f"{t}-01" for t in ("andn", "orn", "xnor", "rol", "ror", "rori")}
+# (Its rev8-01 tests another instruction, brev8, in spite of the name.)
 # Here the specification leaves a choice, and we chose as the repository's machine did, not as QEMU does.
-QEMU_DIFFERS = {f"misalign-{t}-01" for t in ("lh", "lhu", "lw", "sh", "sw")} | {  # it does these without a trap
-    "ebreak"}  # it leaves mtval 0 rather than the instruction's address
+QEMU_DIFFERS = {"cebreak-01"} | {f"misalign-{t}-01" for t in ("lh", "lhu", "lw", "sh", "sw")} | {  # it does these without a trap
+    "ebreak"}  # it leaves, like in cebreak-01, mtval 0 rather than the instruction's address
 
 
 def run(*command):
@@ -67,21 +71,22 @@ def symbols(elf):
                                                          if len(line.split()) == 3)}
 
 
-def write_image(elf, suite, name, source, expected=None):
+def write_image(elf, suite, name, source, expected=None, expected_compressed=None):
     path = f"{OUT}/{suite}/{name}"
     run(TOOL + "objcopy", "-O", "binary", elf, path + ".bin")
     s = symbols(elf)
     assert s["_end"] <= 2 * 1024 * 1024, f"{name} does not fit in RAM"
-    if expected is not None:
-        assert len(expected) * 4 == s["end_signature"] - s["begin_signature"], f"{name}: signature length"
-        with open(path + ".expected", "w") as f:
-            f.write("".join(f"{word:08x}\n" for word in expected))
+    for suffix, words in ((".expected", expected), (".expected-compressed", expected_compressed)):
+        if words is not None:
+            assert len(words) * 4 == s["end_signature"] - s["begin_signature"], f"{name}: signature length"
+            with open(path + suffix, "w") as f:
+                f.write("".join(f"{word:08x}\n" for word in words))
     return "\t".join([suite, name, source, *(f"{s.get(k, 0):x}" for k in ("tohost", "begin_signature", "end_signature", "_end"))])
 
 
 def riscv_test(suite, name):
     elf = f"{WORK}/{suite}-{name}.elf"
-    run(*GCC, "-march=rv32g", "-mabi=ilp32", f"-I{ENV}/p", f"-I{TESTS}/macros/scalar",
+    run(*GCC, "-march=rv32g_zba_zbb", "-mabi=ilp32", f"-I{ENV}/p", f"-I{TESTS}/macros/scalar",
         f"-T{LINK_TESTS}", f"{TESTS}/{suite}/{name}.S", "-o", elf)
     return write_image(elf, suite, name, "itself")
 
@@ -122,9 +127,10 @@ def qemu_signature(elf, compressed):
 
 
 def arch_test(group, name):
-    march = {"I": "rv32i", "M": "rv32im", "privilege": "rv32i_zicsr", "Zifencei": "rv32i_zifencei"}[group]
+    march = {"I": "rv32i", "M": "rv32im", "privilege": "rv32i_zicsr", "Zifencei": "rv32i_zifencei",
+             "C": "rv32ic_zicsr", "F": "rv32if", "K": "rv32i_zbb"}[group]
     folder = f"{ARCH_SUITE}/rv32i_m/{group}"
-    defines = ["-DXLEN=32"] + (["-Drvtest_mtrap_routine=True"] if group == "privilege" else [])
+    defines = ["-DXLEN=32", "-DFLEN=32"] + (["-Drvtest_mtrap_routine=True"] if group == "privilege" or name == "cebreak-01" else [])
     def compile_for(script, suffix):
         elf = f"{WORK}/arch-{group}-{name}.{suffix}.elf"
         run(*GCC, f"-march={march}", "-mabi=ilp32", *defines, f"-I{WORK}/env", f"-I{ARCH_TARGET}", f"-T{script}",
@@ -136,16 +142,16 @@ def arch_test(group, name):
 
     # Compare QEMU with the repository wherever both should agree: that checks the way we build and run, before
     # any of our own hardware is involved.
-    source, expected = "repository", stored
+    source, expected, expected_compressed = "repository", stored, None
     if group != "Zifencei":
-        simulated = qemu_signature(qemus, compressed=False)
+        simulated = qemu_signature(qemus, compressed=group == "C")
         assert (simulated == stored) == (name not in FROM_QEMU | QEMU_DIFFERS), f"{name}: QEMU and the repository"
         if name in FROM_QEMU:
             assert qemu_signature(qemus, compressed=True) == stored, f"{name}: not explained by compressed instructions"
             for i in ADDRESS_WORDS.get(name, []):
                 simulated[i] = (simulated[i] + 0x80000000) % 2**32
-            source, expected = "QEMU", simulated
-    return write_image(ours, "arch-" + group, name, source, expected)
+            source, expected, expected_compressed = "QEMU", simulated, stored
+    return write_image(ours, "arch-" + group, name, source, expected, expected_compressed)
 
 
 shutil.rmtree(OUT, ignore_errors=True)
@@ -155,13 +161,14 @@ LINK_TESTS = link_script(f"{ENV}/p/link.ld", 0)
 LINK_ARCH, LINK_ARCH_QEMU = (link_script(f"{ARCH_TARGET}/link.ld", base) for base in (0, 0x80000000))
 
 jobs = []
-with ThreadPoolExecutor(4) as pool:
-    for suite in ("rv32ui", "rv32um", "rv32mi"):
+with ThreadPoolExecutor(8) as pool:
+    for suite in ("rv32ui", "rv32um", "rv32mi", "rv32uc", "rv32uf", "rv32uzba", "rv32uzbb"):
         os.makedirs(f"{OUT}/{suite}")
         jobs += [pool.submit(riscv_test, suite, name) for name in listed(f"{TESTS}/{suite}/Makefrag")]
-    for group in ("I", "M", "privilege", "Zifencei"):
+    for group in ("I", "M", "privilege", "Zifencei", "C", "F", "K"):
         os.makedirs(f"{OUT}/arch-{group}")
-        jobs += [pool.submit(arch_test, group, name) for name in listed(f"{ARCH_SUITE}/rv32i_m/{group}/Makefrag")]
+        jobs += [pool.submit(arch_test, group, name) for name in listed(f"{ARCH_SUITE}/rv32i_m/{group}/Makefrag")
+                 if group != "K" or name in BIT_MANIPULATION]
 lines = []
 for job in jobs:
     try:

@@ -30,8 +30,14 @@ case class OooConfig(
 ) {
   require(Seq(robEntries, checkpoints, loadQueueEntries, storeQueueEntries, fetchQueueEntries, predictorEntries,
     returnStackDepth).forall(isPow2(_)), "these sizes must be powers of two")
-  require(integerQueueEntries % OooConfig.WIDTH == 0 && integerQueueEntries >= 2 * OooConfig.WIDTH)
-  require(physicalRegisters > 32 + OooConfig.WIDTH)
+  require(robEntries >= 8 && fetchQueueEntries >= 8 && predictorEntries >= 8, "these need at least 8 entries")
+  require(Seq(longQueueEntries, memoryQueueEntries, loadQueueEntries, storeQueueEntries).forall(_ >= OooConfig.WIDTH),
+    "each queue must have room for a whole group")
+  require(returnStackDepth >= 2, "a return stack needs two entries")
+  require(historyEntries == 0 || (isPow2(historyEntries) && historyEntries >= 8), "a history table needs a power of two, from 8 on")
+  require(integerQueueEntries % OooConfig.WIDTH == 0 && integerQueueEntries >= 2 * OooConfig.WIDTH,
+    "the four integer queues need at least two entries each")
+  require(physicalRegisters > 32 + OooConfig.WIDTH, "a whole group must find free registers when the oldest one waits for them")
 
   /** Instructions fetched, renamed and finished per cycle. */
   def width: Int = OooConfig.WIDTH
@@ -52,6 +58,11 @@ case class OooConfig(
 }
 
 object OooConfig {
+
+  /** Small enough for the largest ECP5, and still a real four-wide core. */
+  def medium: OooConfig = OooConfig(robEntries = 32, physicalRegisters = 64, checkpoints = 8, integerQueueEntries = 16,
+    longQueueEntries = 4, memoryQueueEntries = 8, historyEntries = 64)
+
   val WIDTH = 4
 }
 

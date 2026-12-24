@@ -22,17 +22,19 @@ class Alu extends Component {
     AluOp.SRL  -> (io.a |>> shift),
     AluOp.SRA  -> (io.a.asSInt >> shift).asBits, // SInt shifts copy the sign bit
     AluOp.OR   -> (io.a | io.b),
-    AluOp.AND  -> (io.a & io.b)
+    AluOp.AND  -> (io.a & io.b),
+    default    -> B(0, 32 bits) // for bit manipulation there is FastAlu
   )
 }
 
 /** Decides whether a conditional branch is taken. */
 object BranchCondition {
   def apply(funct3: Bits, a: Bits, b: Bits): Bool = {
-    val equal        = a === b
-    val lessSigned   = a.asSInt < b.asSInt
-    val lessUnsigned = a.asUInt < b.asUInt
-    val base         = funct3(2) ? (funct3(1) ? lessUnsigned | lessSigned) | equal
+    val equal = a === b
+    // One subtraction for both kinds of numbers: signed ones are in order too once their highest bits are inverted.
+    def ordered(x: Bits): UInt = ((x.msb ^ !funct3(1)) ## x(30 downto 0)).asUInt
+    val less  = (ordered(a) -^ ordered(b)).msb
+    val base  = funct3(2) ? less | equal
     base ^ funct3(0) // bit 0 inverts the test: BEQ/BNE, BLT/BGE, BLTU/BGEU
   }
 }

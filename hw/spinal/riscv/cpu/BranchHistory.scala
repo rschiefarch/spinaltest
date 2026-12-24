@@ -1,4 +1,4 @@
-package riscv.cpu.ooo
+package riscv.cpu
 
 import spinal.core._
 import spinal.lib._
@@ -19,7 +19,7 @@ object BranchHistory {
     (0 until used by width).map(low => history(low until (low + width).min(used)).resize(width bits)).reduce(_ ^ _)
 }
 
-/** What Execute tells the history tables about a branch, besides its [[riscv.cpu.BranchOutcome]]. */
+/** What Execute tells the history tables about a branch, besides its [[BranchOutcome]]. */
 case class HistoryOutcome() extends Bundle {
   val history       = UInt(BranchHistory.BITS bits) // from before the branch
   val isConditional = Bool()                        // jumps always go the same way, so they get no entries
@@ -28,7 +28,7 @@ case class HistoryOutcome() extends Bundle {
 
 /** Guesses the direction of the branches in one slot of a block, from what happened before them.
   *
-  * The [[riscv.cpu.BranchTable]] knows which way a branch usually goes. But many branches depend on how the program
+  * The [[BranchTable]] knows which way a branch usually goes. But many branches depend on how the program
   * got there: the last round of a loop, or a function that is called from two places. So these
   * tables are looked up with the address and the recent route together. One of them uses a short
   * piece of the route, which is learned quickly, and the other a long piece, which tells more

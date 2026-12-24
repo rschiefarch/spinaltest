@@ -26,6 +26,8 @@ class TrapSoc(config: SocConfig) extends Soc(config) {
 
   cpu.io.trace.simPublic()
   cpu.io.dBus.simPublic()
+  if (cpu.hasFloat) cpu.io.floatTrace.simPublic()
+  if (cpu.hasRamBus) cpu.io.ramBus.simPublic()
   ram.banks.foreach(_.simPublic())
 
   def loadWord(index: Int, value: BigInt): Unit =
@@ -61,7 +63,8 @@ object Interrupts {
 class TrapBench(val name: String, pipeline: Pipeline) {
   override def toString: String = name
 
-  val ramBytes = 16 * 1024
+  val ramBytes   = 16 * 1024
+  val extensions = pipeline.extensions
   private val config = SocConfig(clocksPerBit = 8, ramBytes = ramBytes, pipeline = pipeline)
 
   lazy val compiled: SimCompiled[TrapSoc] = {
@@ -76,7 +79,7 @@ class TrapBench(val name: String, pipeline: Pipeline) {
     */
   private val MAX_LATE = 8
 
-  case class Stats(retired: Int, pairs: Int, interrupts: Int, traps: Map[String, Int])
+  case class Stats(retired: Int, pairs: Int, interrupts: Int, traps: Map[String, Int], floats: Int)
 
   /** Runs `program` on the chip and on the model, comparing every finished instruction and
     * every data-bus access. With `interrupts`, both lines are raised at random moments.
@@ -98,10 +101,12 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       dut.clockDomain.forkStimulus(period = 10)
       dut.clockDomain.waitSampling()
 
-      val model      = new TrapModel(program, ramBytes)
+      val model      = new TrapModel(program, ramBytes, extensions)
       val random     = new Random(seed * 7919 + 1)
       val busSeen    = mutable.Queue[Access]()
       var retired    = 0
+      var floats     = 0
+      val floatSeen  = mutable.Queue[(Int, Long)]()
       var pairs      = 0
       var taken      = 0
       var cycle      = 0
@@ -116,7 +121,9 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       // Such a core may load from RAM early, twice or for nothing: the values it finishes with
       // are what counts. Stores and device accesses must still be exact, but stores come later.
       val runsAhead = dut.cpu.memoryRunsAhead
-      def isChecked(access: Access) = !runsAhead || access.write || access.address >= ramBytes
+      // And one that reads RAM directly does not show those loads on the data bus.
+      val hidesLoads = runsAhead || dut.cpu.hasRamBus
+      def isChecked(access: Access) = !hidesLoads || access.write || access.address >= ramBytes
       def checkOneAccess(): Unit = {
         val expected = model.accesses.dequeue()
         val seen     = busSeen.dequeue()
@@ -134,6 +141,17 @@ class TrapBench(val name: String, pipeline: Pipeline) {
           val access = if (write) Access(cmd.address.toLong, write = true, mask, kept) else Access(cmd.address.toLong, write = false, 0, 0)
           if (isChecked(access)) busSeen += access
         }
+        if (dut.cpu.hasRamBus && dut.cpu.io.ramBus.write.valid.toBoolean) {
+          val write = dut.cpu.io.ramBus.write.payload
+          val mask  = write.mask.toInt
+          val kept  = (0 until 4).filter(b => (mask & (1 << b)) != 0).map(b => write.data.toLong & (0xffL << (8 * b))).sum
+          busSeen += Access(write.address.toLong, write = true, mask, kept)
+        }
+
+        // Writes to one floating-point register come in order. Those to different ones may not. One can also be here just
+        // before its instruction, which leaves the pipeline a cycle later.
+        if (dut.cpu.hasFloat) for (write <- dut.cpu.io.floatTrace if write.valid.toBoolean)
+          floatSeen += write.rd.toInt -> write.value.toLong
 
         val finished = dut.cpu.io.trace.filter(_.valid.toBoolean)
         if (finished.size >= 2) pairs += 1
@@ -159,7 +177,9 @@ class TrapBench(val name: String, pipeline: Pipeline) {
           }
           if (countdown > 1000 && trace.instruction.toLong == 0x30200073L) countdown = 1 + random.nextInt(90) // MRET
           if (failure.isEmpty) {
-            val expected = model.step()
+            val expected = try model.step() catch {
+              case e: IllegalArgumentException => fail(s"cycle $cycle, instruction $retired: the CPU did [$actual], but ${e.getMessage}"); actual
+            }
             history += f"cycle $cycle%6d  $actual"
             if (history.size > 12) history.dequeue()
             if (actual != expected)
@@ -170,12 +190,19 @@ class TrapBench(val name: String, pipeline: Pipeline) {
             late = if (waiting) late + 1 else 0
             if (late > MAX_LATE) fail(s"cycle $cycle: an enabled interrupt is still waiting after $late instructions")
           }
-          if (runsAhead) model.accesses.dequeueAll(!isChecked(_))
-          else while (failure.isEmpty && model.accesses.nonEmpty) {
+          model.accesses.dequeueAll(!isChecked(_))
+          if (!runsAhead) while (failure.isEmpty && model.accesses.nonEmpty) {
             if (busSeen.isEmpty) fail(s"cycle $cycle: the CPU never did [${model.accesses.head}] (instruction at ${actual.pc.toHexString})")
             else checkOneAccess()
           }
         }
+        while (failure.isEmpty && floatSeen.nonEmpty && model.floatWrites.exists(_._1 == floatSeen.head._1)) {
+          val (rd, value) = floatSeen.dequeue()
+          val (_, expected) = model.floatWrites.removeFirst(_._1 == rd).get
+          if (value != expected) fail(f"cycle $cycle: the CPU wrote $value%08x to f$rd, expected $expected%08x")
+          floats += 1
+        }
+        if (floatSeen.size > 4) fail(s"cycle $cycle: writes to floating-point registers that no instruction asked for: $floatSeen")
         if (runsAhead) {
           while (failure.isEmpty && model.accesses.nonEmpty && busSeen.nonEmpty) checkOneAccess()
           // Whatever is left over has not finished yet. A store may not be this early.
@@ -200,8 +227,10 @@ class TrapBench(val name: String, pipeline: Pipeline) {
 
       dut.clockDomain.waitSamplingWhere(failure.nonEmpty || dut.io.gpioOut.toLong == TrapProgram.DONE)
       if (failure.isEmpty) {
-        dut.clockDomain.waitSampling(12)
+        dut.clockDomain.waitSampling(if (dut.cpu.hasFloat) 100 else 12)
         if (failure.isEmpty && busSeen.nonEmpty) fail(s"the CPU did extra data-bus accesses: ${busSeen.take(4).mkString("; ")}")
+        if (failure.isEmpty && (floatSeen.nonEmpty || model.floatWrites.nonEmpty))
+          fail(s"at the end, some writes to floating-point registers do not match: $floatSeen, expected ${model.floatWrites}")
         if (failure.isEmpty && model.accesses.nonEmpty) fail(s"the CPU never did ${model.accesses.take(4).mkString("; ")}")
         for (word <- 0 until ramBytes / 4 if failure.isEmpty) {
           val expected = (0 until 4).map(lane => (model.ram(4 * word + lane) & 0xffL) << (8 * lane)).sum
@@ -212,7 +241,7 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       failure.foreach { message =>
         throw new AssertionError(s"$name, $runName: $message\n  last instructions finished:\n    " + history.mkString("\n    "))
       }
-      stats = Stats(retired, pairs, taken, model.trapCounts.toMap)
+      stats = Stats(retired, pairs, taken, model.trapCounts.toMap, floats)
     }
     stats
   }
@@ -222,8 +251,15 @@ object TrapBench {
   val cores = Seq(
     new TrapBench("5-stage", FiveStage),
     new TrapBench("7-stage", SevenStage),
-    new TrapBench("dual-issue", DualIssue),
+    new TrapBench("dual-issue", DualIssue()),
     new TrapBench("out-of-order", OutOfOrder())
+  )
+
+  /** With fewer extensions. */
+  val dualIssueVariants = Seq(
+    new TrapBench("dual-issue, no floating point", DualIssue(floatingPoint = false)),
+    new TrapBench("dual-issue, no bit manipulation", DualIssue(bitManipulation = false)),
+    new TrapBench("dual-issue, neither", DualIssue(bitManipulation = false, floatingPoint = false))
   )
 
   /** Small queues are full all the time, so this finds what the normal sizes hide. */
@@ -231,6 +267,11 @@ object TrapBench {
     new TrapBench("out-of-order, small", OutOfOrder(OooConfig(robEntries = 16, physicalRegisters = 44, checkpoints = 2,
       integerQueueEntries = 8, longQueueEntries = 4, memoryQueueEntries = 4, loadQueueEntries = 4, storeQueueEntries = 4,
       fetchQueueEntries = 16, predictorEntries = 16, returnStackDepth = 4))),
+    // The smallest that there can be, and the one whose clock speed is in the README.
+    new TrapBench("out-of-order, tiny", OutOfOrder(OooConfig(robEntries = 8, physicalRegisters = 37, checkpoints = 2,
+      integerQueueEntries = 8, longQueueEntries = 4, memoryQueueEntries = 4, loadQueueEntries = 4, storeQueueEntries = 4,
+      fetchQueueEntries = 8, predictorEntries = 8, returnStackDepth = 2, historyEntries = 0))),
+    new TrapBench("out-of-order, medium", OutOfOrder(OooConfig.medium)),
     new TrapBench("out-of-order, no load speculation", OutOfOrder(OooConfig(speculateLoads = false)))
   )
 }

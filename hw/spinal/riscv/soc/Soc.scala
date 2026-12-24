@@ -15,10 +15,16 @@ object MemoryMap {
 }
 
 /** Which processor to build. */
-sealed trait Pipeline
+sealed trait Pipeline {
+  def extensions: Extensions = Extensions() // to RV32IM
+}
 case object FiveStage  extends Pipeline // the easiest to follow
 case object SevenStage extends Pipeline // a faster clock
-case object DualIssue  extends Pipeline // eight stages, up to two instructions per cycle
+
+/** Nine stages, up to two instructions per cycle. It always has compressed instructions, the other extensions if wanted. */
+case class DualIssue(bitManipulation: Boolean = true, floatingPoint: Boolean = true) extends Pipeline {
+  override def extensions: Extensions = Extensions(compressed = true, bitManipulation, floatingPoint)
+}
 
 /** Up to four instructions per cycle, in any order that gives the right result. */
 case class OutOfOrder(core: OooConfig = OooConfig()) extends Pipeline
@@ -28,8 +34,9 @@ case class SocConfig(
     ramBytes: Int = 16 * 1024,
     predictorEntries: Int = 32, // 0 builds the CPU without a branch predictor
     returnStackDepth: Int = 8,  // 0 builds the predictor without a return stack
+    historyEntries: Int = 256,  // of each branch history table, for the dual-issue CPU
     program: Seq[BigInt] = Nil,
-    pipeline: Pipeline = DualIssue
+    pipeline: Pipeline = DualIssue()
 )
 
 /** The complete chip: CPU, RAM, UART, GPIO and timer. */
@@ -44,12 +51,13 @@ class Soc(config: SocConfig) extends Component {
   val cpu: Core = config.pipeline match {
     case FiveStage  => new Cpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
     case SevenStage => new SevenStageCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
-    case DualIssue  => new DualIssueCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
+    case dual: DualIssue =>
+      new DualIssueCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth, config.historyEntries, config.ramBytes, dual.extensions)
     case OutOfOrder(core) =>
       // Only RAM may be read early. Everything else, even an address where there is nothing, is read in order.
       new OutOfOrderCpu(MemoryMap.RAM, core.copy(isPlainMemory = _ < config.ramBytes))
   }
-  val ram   = new OnChipRam(config.ramBytes, config.program, cpu.fetchWords)
+  val ram   = new OnChipRam(config.ramBytes, config.program, cpu.fetchWords, cpu.hasRamBus)
   val uart  = new Uart(config.clocksPerBit)
   val gpio  = new Gpio
   val timer = new MachineTimer
@@ -65,6 +73,7 @@ class Soc(config: SocConfig) extends Component {
 
   cpu.io.iBus <> ram.io.iBus
   cpu.io.dBus <> decoder.io.master
+  if (cpu.hasRamBus) cpu.io.ramBus <> ram.io.direct
   for ((port, (device, _)) <- decoder.io.devices.zip(devices)) port <> device
 
   cpu.io.timerInterrupt    := timer.io.interrupt

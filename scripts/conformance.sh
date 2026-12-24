@@ -39,6 +39,6 @@ docker build -q --provenance=false -t spinaltest-conformance - <scripts/conforma
 
 echo "Compiling the tests"
 # No network, no root, and nothing writable but the output folder.
-docker run --rm --network none --user "$(id -u):$(id -g)" --cpus 4 --read-only --tmpfs /tmp \
+docker run --rm --network none --user "$(id -u):$(id -g)" --cpus 8 --read-only --tmpfs /tmp \
   -v "$PWD/scripts/conformance:/scripts:ro" -v "$sources:/sources:ro" -v "$out:/out" \
   spinaltest-conformance python3 -I /scripts/build.py

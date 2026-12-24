@@ -84,7 +84,8 @@ object LongLatencyUnitBench {
           assert(index >= 0, s"cycle $time: a result for tag $tag, which is not running")
           val done = running.remove(index)
           assert((rd, value) == (done.operation.rd, done.operation.value), s"cycle $time: result of ${done.operation}")
-          assert(done.wokenAt.nonEmpty, s"cycle $time: ${done.operation} finished without a wakeup")
+          // Exactly then, because the first integer port leaves the register file's write port free for it.
+          assert(done.wokenAt.contains(time - 2), s"cycle $time: ${done.operation} finished, and was announced at ${done.wokenAt}")
           if (!done.operation.isDivision) assert(time - done.since == 3, s"cycle $time: a multiplication takes 3 cycles")
           finished = Some(done.operation)
         }

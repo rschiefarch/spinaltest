@@ -4,6 +4,13 @@ import spinal.core._
 
 object AluOp extends SpinalEnum {
   val ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND = newElement()
+  // Of the bit manipulation extension, the ones that are as easy as these.
+  val ANDN, ORN, XNOR, ROL, ROR, SEXTB, SEXTH, ZEXTH = newElement()
+}
+
+/** The other bit manipulation instructions, for [[BitUnit]]. MIN and MAX also stand for the unsigned ones. */
+object BitOp extends SpinalEnum {
+  val SH1ADD, SH2ADD, SH3ADD, CLZ, CTZ, CPOP, MIN, MAX, ORCB, REV8 = newElement()
 }
 
 /** What the ALU's first operand is. ZERO is for LUI, which computes 0 + immediate. */
@@ -31,15 +38,20 @@ case class Control() extends Bundle {
   val isEcall    = Bool()
   val isEbreak   = Bool()
   val isMret     = Bool()
+  val isBitOp    = Bool() // one for the bit unit, namely...
+  val bitOp      = BitOp()
+  val isFloat    = Bool() // it uses the floating-point registers. FloatControl has the rest.
 }
 
-/** Turns a 32-bit RV32IM instruction into control signals. Purely combinational.
+/** Turns a 32-bit RV32IM instruction into control signals, and with `bitManipulation` those of Zba and Zbb too.
+  * `floatingPoint` adds those of F, as far as the integer part of the processor has to do with them.
+  * Purely combinational.
   *
   * The style to notice: every output gets a default first, and the `switch` then
   * overrides only what differs. In SpinalHDL the last assignment wins, and a
   * signal left unassigned on some path is reported as a latch error.
   */
-class Decoder extends Component {
+class Decoder(bitManipulation: Boolean = false, floatingPoint: Boolean = false) extends Component {
   val io = new Bundle {
     val instruction = in Bits (32 bits)
     val control     = out(Control())
@@ -81,6 +93,9 @@ class Decoder extends Component {
   c.isEcall   := False
   c.isEbreak  := False
   c.isMret    := False
+  c.isBitOp   := False
+  c.bitOp     := BitOp.SH1ADD
+  c.isFloat   := False
 
   switch(instruction(6 downto 0)) {
     is(B"0110111") { // LUI
@@ -187,5 +202,64 @@ class Decoder extends Component {
       }
     }
     default { c.illegal := True }
+  }
+
+  if (bitManipulation) {
+    // Their places in the two groups above are illegal otherwise. All of them read rs1 and write rd, as those groups do.
+    def simple(op: SpinalEnumElement[AluOp.type]): Unit = {
+      c.illegal := False
+      c.aluOp   := op
+    }
+    def forUnit(op: SpinalEnumElement[BitOp.type]): Unit = {
+      c.illegal := False
+      c.isBitOp := True
+      c.bitOp   := op
+    }
+    when(instruction(6 downto 0) === B"0010011") {
+      switch(funct7 ## funct3) {
+        is(B"0110000" ## B"001") {
+          switch(instruction(24 downto 20)) {
+            is(0) { forUnit(BitOp.CLZ) }
+            is(1) { forUnit(BitOp.CTZ) }
+            is(2) { forUnit(BitOp.CPOP) }
+            is(4) { simple(AluOp.SEXTB) }
+            is(5) { simple(AluOp.SEXTH) }
+          }
+        }
+        is(B"0110000" ## B"101") { simple(AluOp.ROR) } // RORI
+        is(B"0010100" ## B"101") { when(instruction(24 downto 20) === 7) { forUnit(BitOp.ORCB) } }
+        is(B"0110100" ## B"101") { when(instruction(24 downto 20) === 24) { forUnit(BitOp.REV8) } }
+      }
+    }
+    when(instruction(6 downto 0) === B"0110011") {
+      switch(funct7 ## funct3) {
+        is(B"0010000" ## B"010") { forUnit(BitOp.SH1ADD) }
+        is(B"0010000" ## B"100") { forUnit(BitOp.SH2ADD) }
+        is(B"0010000" ## B"110") { forUnit(BitOp.SH3ADD) }
+        is(B"0100000" ## B"111") { simple(AluOp.ANDN) }
+        is(B"0100000" ## B"110") { simple(AluOp.ORN) }
+        is(B"0100000" ## B"100") { simple(AluOp.XNOR) }
+        is(B"0110000" ## B"001") { simple(AluOp.ROL) }
+        is(B"0110000" ## B"101") { simple(AluOp.ROR) }
+        is(B"0000100" ## B"100") { when(instruction(24 downto 20) === 0) { simple(AluOp.ZEXTH) } }
+        // For these the ALU finds out which one is smaller.
+        is(B"0000101" ## B"100") { forUnit(BitOp.MIN); c.aluOp := AluOp.SLT }
+        is(B"0000101" ## B"101") { forUnit(BitOp.MIN); c.aluOp := AluOp.SLTU }
+        is(B"0000101" ## B"110") { forUnit(BitOp.MAX); c.aluOp := AluOp.SLT }
+        is(B"0000101" ## B"111") { forUnit(BitOp.MAX); c.aluOp := AluOp.SLTU }
+      }
+    }
+  }
+  if (floatingPoint) {
+    when(FloatControl.isFloat(instruction)) {
+      c.isFloat := True
+      c.illegal := !FloatControl.isLegal(instruction)
+      // The address of a load or store, or a number to convert, comes from an integer register.
+      c.isLoad   := instruction(6 downto 0) === B"0000111"
+      c.isStore  := instruction(6 downto 0) === B"0100111"
+      c.readsRs1 := !instruction(6) || FloatControl.readsInteger(instruction)
+      c.writesRd := FloatControl.writesInteger(instruction)
+      when(instruction(5)) { c.immediate := immS }
+    }
   }
 }

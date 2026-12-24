@@ -6,10 +6,12 @@ case class Retired(pc: Long, write: Option[(Int, Long)]) {
     f"pc=$pc%08x " + write.map { case (rd, value) => f"x$rd=$value%08x" }.getOrElse("no register write")
 }
 
-/** A plain software RV32IM interpreter, one instruction at a time.
+/** A plain software RISC-V interpreter, one instruction at a time.
   *
   * It shares no code with the hardware, so a mistake would have to be made twice,
   * independently, to go unnoticed. No CSRs or traps: other tests cover those.
+  * It always understands compressed instructions and bit manipulation: whether there are any is up to the program.
+  * Floating point is left to [[TrapModel]].
   */
 class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
   private val ram  = new Array[Byte](ramBytes)
@@ -24,7 +26,9 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
   private def unsigned(v: Int): Long = v & 0xffffffffL
 
   def step(): Retired = {
-    val i      = read(pc, 4)
+    val length = if ((read(pc, 2) & 3) == 3) 4 else 2
+    val i      = if (length == 4) read(pc, 4) else CompressedModel.expand(read(pc, 2)).getOrElse(
+      sys.error(f"reference model: illegal compressed instruction ${read(pc, 2)}%04x at $pc%08x"))
     val rd     = (i >>> 7) & 31
     val funct3 = (i >>> 12) & 7
     val funct7 = i >>> 25
@@ -32,18 +36,18 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
     val b      = x((i >>> 20) & 31)
     val immI   = i >> 20
     val here   = pc
-    pc += 4
+    pc += length
 
-    val result: Option[Int] = i & 0x7f match {
+    val result: Option[Int] = BitModel.result(i, a, b).orElse(i & 0x7f match {
       case 0x37 => Some(i & 0xfffff000)
       case 0x17 => Some(here + (i & 0xfffff000))
       case 0x6f =>
         val offset = ((i >> 31) << 20) | (i & 0xff000) | (((i >>> 20) & 1) << 11) | (((i >>> 21) & 0x3ff) << 1)
         pc = here + offset
-        Some(here + 4)
+        Some(here + length)
       case 0x67 =>
         pc = (a + immI) & ~1
-        Some(here + 4)
+        Some(here + length)
       case 0x63 =>
         val offset = ((i >> 31) << 12) | (((i >>> 7) & 1) << 11) | (((i >>> 25) & 0x3f) << 5) | (((i >>> 8) & 0xf) << 1)
         val taken = funct3 match {
@@ -75,7 +79,7 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
       case 0x33 if funct7 == 0x20 && funct3 == 0 => Some(a - b)
       case 0x33 => Some(alu(funct3, funct7 == 0x20, a, b))
       case opcode => sys.error(f"reference model: unsupported opcode $opcode%02x at $here%08x")
-    }
+    })
 
     val write = result.filter(_ => rd != 0)
     write.foreach(x(rd) = _)

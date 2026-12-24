@@ -15,7 +15,7 @@
 - 2026-12-23: In the seven-stage core a write to any CSR restarts the instructions behind it. That is simple
   and safe, costs four cycles, and such writes are rare.
 - 2026-12-23: The dual-issue core issues in order and has eight stages. With seven, choosing a pair held the
-  clock at about 56 MHz.
+  clock at about 56 MHz. (Since 2026-12-25 it has nine, see below.)
 - 2026-12-23: In a pair, only one instruction may use memory, the multiplier or the branch unit. A second
   memory port or multiplier would cost more than these programs would gain.
 - 2026-12-23: Division, CSR and system instructions never pair. They are rare, and it keeps traps simple.
@@ -36,8 +36,8 @@
 - 2026-12-24: "4 wide" means that four instructions are fetched, renamed and finished per cycle. Up to six can start: four
   integer ones (one of them a branch or jump), one multiplication or division, and one load or store.
 - 2026-12-24: The sizes in `OooConfig` (64 instructions in flight, 96 physical registers, queues of 8 to 32) are
-  usual for a core of this width, not tuned. A group of four only enters when each queue has room for four,
-  whatever the group holds. So very small queues are slower than they look.
+  usual for a core of this width, not tuned. A group of four only enters when the reorder buffer and the load and store queues have
+  room for four, whatever the group holds. So very small ones are slower than they look.
 - 2026-12-24: Vivado is not installed here, so size and clock come from Yosys and nextpnr. The full out-of-order core fits on no
   ECP5, so its size is counted for an Artix-7 200T, without placing it. The clock comes from `medium-out-of-order`, a version
   with half the queues, on the largest ECP5. It is an estimate after placement, as the wiring did not finish. Clock and work per cycle must come from the same version:
@@ -79,3 +79,36 @@
   first port's register write port, and CSR instructions borrow the multiplier's ports.
 - 2026-12-24: Tried and dropped: telling the instructions that wait for a load one cycle later. It cost 6 to 8% of the work per cycle
   and did not raise the clock.
+- 2026-12-25: The dual-issue core is the final design, by the owner's choice, and is tuned for an ECP5 of speed grade 6. It has compressed
+  instructions (C), bit manipulation (Zba, Zbb) and single-precision floating point (F). The other three cores stay as they
+  are, to learn from. Left out on purpose: virtual memory, atomics, double precision, caches.
+- 2026-12-25: It reads RAM in Execute, over a port of its own, so a loaded word costs one cycle of waiting instead of two. Bytes and halfwords
+  still cost two. The clock did not suffer. The price: a store that has just happened must be mixed into what a load reads.
+- 2026-12-25: Compressed instructions cannot be left out of the dual-issue core, as its fetch unit is made for them. The other two
+  extensions can: `DualIssue(bitManipulation = false, floatingPoint = false)`.
+- 2026-12-25: One stage was added for them: Align cuts the instructions out of the fetched blocks. So a wrong guess costs six cycles, not five.
+- 2026-12-25: The branch table remembers a branch by its last halfword. If a program overwrites its own code, or two branches
+  share an entry, Fetch can go on elsewhere in the middle of an instruction. Then that instruction is fetched again. This costs time only.
+- 2026-12-25: Of an illegal compressed instruction, `mtval` gives its 16 bits. Of one that expands to an instruction that is illegal
+  at that moment (floating point while it is switched off), it gives 0. The specification allows both.
+- 2026-12-25: Floating point starts switched off (`mstatus.FS` = 0), as on most chips. A program must switch it on.
+- 2026-12-25: Any instruction that writes a floating-point register or flag sets `mstatus.FS` to "dirty". So does one that only
+  could have raised a flag, or a store. The specification allows being too careful here.
+- 2026-12-25: "Tiny" is decided after rounding, as the specification demands. Results that are not a number are always `7fc00000`.
+- 2026-12-25: One circuit does addition, multiplication and the fused operations. So an addition takes as long as a fused multiply-add: an
+  instruction that needs the result waits six cycles. A new one can start every cycle.
+- 2026-12-25: Integer division makes two bits per cycle and skips leading zeros, 11 to 21 cycles in all. Floating-point division and square root make
+  one, about 35 cycles in all. Faster ones cost much for rare instructions.
+- 2026-12-25: Only the first of two waiting instructions can use the floating-point registers. So it can pair with an integer
+  instruction after it, but not with one before it. Letting it be the second would put more work into the slowest stage.
+- 2026-12-25: The branch predictor keeps its 32 entries and 256 history entries. Twice as many of both save about 1% on
+  compiled C code and nothing on the benchmarks.
+- 2026-12-25: Tried and dropped, because the clock did not rise: letting the history predictor learn a cycle later; other Yosys and nextpnr options.
+- 2026-12-25: The content of the predictor's tables after power-up is random in simulation, and changes recursive Fibonacci by up to 10%, and most
+  other programs by less than 1%. `BenchmarkTest` always starts from the same content.
+- 2026-12-25: Registers that the privileged specification demands but lets be 0 now read as 0 on all four cores, instead of trapping: the performance
+  counters 3 to 31 with their event selectors, `mstatush` and `mconfigptr`. An independent review noticed that they were missing.
+- 2026-12-25: An independent review found nothing wrong in the hardware of the dual-issue core or of the rearranged out-of-order core. It noticed that
+  waiting instructions in the latter check for a wakeup in the cycle in which they enter, although Dispatch has already done so.
+  That costs a few comparators. It stays, so that each queue is right on its own.
+- 2026-12-25: A store of a byte or halfword to the GPIO output changes only that part. Until now it overwrote all of it.

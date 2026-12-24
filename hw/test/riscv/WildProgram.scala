@@ -1,5 +1,6 @@
 package riscv
 
+import riscv.cpu.Extensions
 import riscv.soc.MemoryMap
 import riscv.software._
 
@@ -27,14 +28,17 @@ object WildProgram {
     Mix("nonsense on wrong paths", 40, 22, 16, 22, wrongPath = 30)
   )
 
-  def apply(seed: Int, mix: Mix, items: Int = 420, repeats: Int = 3): Seq[BigInt] = {
-    val random = new Random(seed * 31 + mixes.indexOf(mix))
-    val asm    = new Assembler
+  def apply(seed: Int, mix: Mix, items: Int = 420, repeats: Int = 3, extensions: Extensions = Extensions()): Seq[BigInt] = {
+    val random  = new Random(seed * 31 + mixes.indexOf(mix))
+    val variant = new ProgramVariant(seed, extensions)
+    val asm     = variant.assembler
     import asm._
     import Reg.{s0 => base, s1 => uart, s2 => counter, s3 => gpio, t3 => slow, t4 => late, t5 => address, _}
 
     val pendingLabels = mutable.Queue[String]()
-    def register = 1 + random.nextInt(7)
+    // With compressed instructions, `register` is mostly one of x11 to x15, so these four move out of the way.
+    val Seq(a1, a2, a3, a4) = if (extensions.compressed) Seq(sp, gp, tp, a7) else Seq(Reg.a1, Reg.a2, Reg.a3, Reg.a4)
+    def register = variant.register(1 + random.nextInt(7))
     def offset   = random.nextInt(28)
     def aligned  = offset & ~3
     var unique   = 0
@@ -78,7 +82,7 @@ object WildProgram {
       case 3 => arithmetic()
     }
 
-    j("start")
+    fullLength(j("start"))
     require(here == TrapProgram.HANDLER)
     csrr(s4, 0x342)
     csrr(s5, 0x341)
@@ -86,20 +90,22 @@ object WildProgram {
     csrr(s7, 0xb02)
     csrr(s11, 0x300)
     blt(s4, zero, "return")
-    addi(s5, s5, 4)
+    TrapProgram.skipInstruction(asm, s5, extensions)
     csrw(0x341, s5)
+    variant.startFloat(asm, a7)
     label("return")
     mret()
 
     label("start")
+    variant.clearRegisters(asm)
     li(base, DATA)
     li(uart, MemoryMap.UART)
     li(gpio, MemoryMap.GPIO)
     mv(address, base)
     li(late, 0)
     for (r <- Seq(a0, a1, a2, a3, a4, t6, slow)) li(r, 0)
-    for (r <- 1 until 8) li(r, random.nextInt())
-    for (i <- 0 until 16) sw(1 + i % 7, 4 * i, base)
+    for (r <- 1 until 8) li(variant.register(r), random.nextInt())
+    for (i <- 0 until 16) sw(variant.register(1 + i % 7), 4 * i, base)
     li(s4, TrapProgram.HANDLER)
     csrw(0x305, s4)
     li(s8, 0x880)
@@ -107,6 +113,8 @@ object WildProgram {
     li(s10, 0x800)
     csrw(0x304, s8)
     csrrsi(zero, 0x300, 8)
+    variant.startFloat(asm, a7)
+    variant.initializeFloat(asm, register)
     li(counter, repeats)
     label("again")
     csrw(0x304, s8)
@@ -169,15 +177,17 @@ object WildProgram {
       case 4 =>
         auipc(t6, 0)
         jalr(register, t6, 8 + 4 * random.nextInt(2))
-        arithmetic()
+        fullLength(arithmetic())
       case 5 => // data-dependent indirect jump: one of two targets
         val l = fresh("ind")
         andi(t6, register, 4)
-        auipc(a1, 0)
-        add(t6, t6, a1)
-        jalr(zero, t6, 16)
-        arithmetic()
-        arithmetic()
+        fullLength {
+          auipc(a1, 0)
+          add(t6, t6, a1)
+          jalr(zero, t6, 16)
+          arithmetic()
+          arithmetic()
+        }
         label(l)
       case 6 => // late branch with stores and device accesses behind it
         lateOffset()
@@ -220,7 +230,10 @@ object WildProgram {
       add(address, base, late)
     }
     def deviceItem(): Unit = random.nextInt(14) match {
-      case 0 | 1 => lw(Seq(t6, 1, 2, 3)(random.nextInt(4)), 4 * random.nextInt(2), gpio)
+      case 0     => lw(Seq(t6, 1, 2, 3)(random.nextInt(4)), 4 * random.nextInt(2), gpio)
+      case 1     => // what was written there before, or a part of it
+        storeTo(gpio, 4)
+        loadFrom(gpio, 4)
       case 2     => sw(register, 4, uart)
       case 3     => if (random.nextInt(3) == 0) sw(register, 0, uart) else sw(register, 4, uart)
       case 4     => csrrw(register, 0x340, register)
@@ -251,17 +264,20 @@ object WildProgram {
         load()
       case 12    => // mret to the next instruction
         csrrci(zero, 0x300, 8)
-        auipc(t6, 0)
-        addi(t6, t6, 16)
-        csrw(0x341, t6)
-        mret()
+        fullLength {
+          auipc(t6, 0)
+          addi(t6, t6, 16)
+          csrw(0x341, t6)
+          mret()
+        }
         csrrsi(zero, 0x300, 8)
       case 13    => csrrw(register, if (random.nextBoolean()) 0xb02 else 0xb82, register)
     }
-    for (_ <- 0 until items) {
+    for (_ <- 0 until (if (extensions.compressed) items * 5 / 6 else items)) { // there, each item brings more with it
       // labels of forward jumps land a few items later
       if (pendingLabels.nonEmpty && random.nextInt(2) == 0) label(pendingLabels.dequeue())
       val n = random.nextInt(mix.memory + mix.control + mix.devices + mix.arithmetic + mix.wrongPath)
+      variant.extra(asm, register, floatBase = base)
       if (n < mix.wrongPath) wrongPathItem()
       else if (n < mix.wrongPath + mix.memory) memoryItem()
       else if (n < mix.wrongPath + mix.memory + mix.control) controlItem()

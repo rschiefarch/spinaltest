@@ -1,6 +1,7 @@
 package riscv
 
 import org.scalatest.funsuite.AnyFunSuite
+import riscv.cpu.Extensions
 import riscv.soc._
 import spinal.core._
 import spinal.core.sim._
@@ -21,10 +22,18 @@ case class ConformanceImage(suite: String, name: String, tohost: Long, signature
     Files.readAllBytes(Path.of(s"$path.bin")).padTo((end + 3) / 4 * 4, 0.toByte).grouped(4)
       .map(bytes => BigInt(1, bytes.reverse)).toSeq
 
-  /** The signature it should leave. None: the test checks itself. */
-  def expected: Option[Seq[Long]] = {
-    val file = Path.of(s"$path.expected")
-    if (Files.exists(file)) Some(Files.readAllLines(file).asScala.toSeq.map(java.lang.Long.parseLong(_, 16))) else None
+  /** The signature it should leave. None: the test checks itself. Where jumps may go depends on `compressed`. */
+  def expected(compressed: Boolean): Option[Seq[Long]] =
+    (if (compressed) Seq("expected-compressed", "expected") else Seq("expected"))
+      .map(suffix => Path.of(s"$path.$suffix")).find(Files.exists(_))
+      .map(file => Files.readAllLines(file).asScala.toSeq.map(java.lang.Long.parseLong(_, 16)))
+
+  /** Whether a processor with these extensions has the instructions of this suite. */
+  def isFor(extensions: Extensions): Boolean = suite match {
+    case "rv32uc" | "arch-C"                 => extensions.compressed
+    case "rv32uf" | "arch-F"                 => extensions.floatingPoint
+    case "rv32uzba" | "rv32uzbb" | "arch-K"  => extensions.bitManipulation
+    case _                                   => true
   }
 }
 
@@ -49,6 +58,7 @@ class ConformanceBench(core: SocBench) {
 
   private class ConformanceSoc(config: SocConfig) extends SocBench.ObservableSoc(config) {
     cpu.io.dBus.simPublic()
+    if (cpu.hasRamBus) cpu.io.ramBus.simPublic()
     def readWord(index: Int): Long = ram.banks(index % cpu.fetchWords).getBigInt(index / cpu.fetchWords).toLong
   }
 
@@ -76,6 +86,10 @@ class ConformanceBench(core: SocBench) {
         cycles += 1
         if (cmd.valid.toBoolean && cmd.ready.toBoolean && cmd.write.toBoolean && cmd.address.toLong == image.tohost)
           result = cmd.data.toLong
+        if (dut.cpu.hasRamBus) {
+          val write = dut.cpu.io.ramBus.write
+          if (write.valid.toBoolean && write.payload.address.toLong == image.tohost) result = write.payload.data.toLong
+        }
       }
       dut.clockDomain.waitSampling(4) // the last store reaches RAM
 
@@ -83,7 +97,7 @@ class ConformanceBench(core: SocBench) {
         if (result == 0) Some(s"it did not finish in $MAX_CYCLES cycles")
         else if (result != 1) Some(s"it reported failure in its test case ${result >> 1}" +
           (if ((result & UNEXPECTED_TRAP) == UNEXPECTED_TRAP) " (or a trap that it did not expect)" else ""))
-        else image.expected.flatMap { expected =>
+        else image.expected(core.config.pipeline.extensions.compressed).flatMap { expected =>
           val actual = image.signature.map(address => dut.readWord(address / 4))
           assert(actual.nonEmpty && actual.size == expected.size, "the images are damaged: run scripts/conformance.sh again")
           val wrong = expected.indices.filter(i => actual(i) != expected(i))
@@ -99,7 +113,7 @@ class ConformanceBench(core: SocBench) {
 
 object ConformanceBench {
   val RAM_BYTES       = 2 * 1024 * 1024 // the jal test spans almost 2 MiB
-  val MAX_CYCLES      = 100000
+  val MAX_CYCLES      = 4000000 // the longest take about a million
   val UNEXPECTED_TRAP = 1337 // riscv-tests puts this in the result then
 }
 
@@ -118,7 +132,8 @@ class ConformanceTest extends AnyFunSuite {
 
   /** From the suites' own lists, at the commits that scripts/conformance.sh names. */
   private val sizes = Map("rv32ui" -> 43, "rv32um" -> 8, "rv32mi" -> 16,
-    "arch-I" -> 38, "arch-M" -> 8, "arch-privilege" -> 16, "arch-Zifencei" -> 1)
+    "arch-I" -> 38, "arch-M" -> 8, "arch-privilege" -> 16, "arch-Zifencei" -> 1,
+    "rv32uc" -> 1, "rv32uf" -> 11, "rv32uzba" -> 3, "rv32uzbb" -> 18, "arch-C" -> 27, "arch-F" -> 146, "arch-K" -> 6)
 
   private val images = ConformanceImage.all
 
@@ -130,7 +145,7 @@ class ConformanceTest extends AnyFunSuite {
 
   for (core <- SocBench.cores) {
     val bench = new ConformanceBench(core)
-    for (image <- images) {
+    for (image <- images if image.isFor(core.config.pipeline.extensions)) {
       val id = s"${image.suite}/${image.name}"
       test(s"$core, $id") {
         val problem = bench.run(image)
