@@ -10,6 +10,7 @@ case class Retired(pc: Long, write: Option[(Int, Long)]) {
   *
   * It shares no code with the hardware, so a mistake would have to be made twice,
   * independently, to go unnoticed. No CSRs or traps: other tests cover those.
+  * It always understands compressed instructions; whether a program has any is up to the program.
   */
 class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
   private val ram  = new Array[Byte](ramBytes)
@@ -24,7 +25,9 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
   private def unsigned(v: Int): Long = v & 0xffffffffL
 
   def step(): Retired = {
-    val i      = read(pc, 4)
+    val length = if ((read(pc, 2) & 3) == 3) 4 else 2
+    val i      = if (length == 4) read(pc, 4) else CompressedModel.expand(read(pc, 2)).getOrElse(
+      sys.error(f"reference model: illegal compressed instruction ${read(pc, 2)}%04x at $pc%08x"))
     val rd     = (i >>> 7) & 31
     val funct3 = (i >>> 12) & 7
     val funct7 = i >>> 25
@@ -32,7 +35,7 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
     val b      = x((i >>> 20) & 31)
     val immI   = i >> 20
     val here   = pc
-    pc += 4
+    pc += length
 
     val result: Option[Int] = i & 0x7f match {
       case 0x37 => Some(i & 0xfffff000)
@@ -40,10 +43,10 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
       case 0x6f =>
         val offset = ((i >> 31) << 20) | (i & 0xff000) | (((i >>> 20) & 1) << 11) | (((i >>> 21) & 0x3ff) << 1)
         pc = here + offset
-        Some(here + 4)
+        Some(here + length)
       case 0x67 =>
         pc = (a + immI) & ~1
-        Some(here + 4)
+        Some(here + length)
       case 0x63 =>
         val offset = ((i >> 31) << 12) | (((i >>> 7) & 1) << 11) | (((i >>> 25) & 0x3f) << 5) | (((i >>> 8) & 0xf) << 1)
         val taken = funct3 match {

@@ -70,3 +70,14 @@ object SumIsBelow {
     needed.dropLow(1) === given && needed.lsb === carryIn
   }
 }
+
+/** Is a + b equal to `sum`? The answer is there sooner than the sum, for the same reason as in [[SumIsBelow]]: if it is
+  * equal, then a xor b xor sum is the carry into each bit, and the carry out follows from that.
+  */
+object SumEquals {
+  def apply(a: Bits, b: Bits, sum: Bits): Bool = {
+    val carryIn  = a ^ b ^ sum
+    val carryOut = (a & b) | ((a | b) & ~sum)
+    carryIn === (carryOut(carryOut.high - 1 downto 0) ## False)
+  }
+}

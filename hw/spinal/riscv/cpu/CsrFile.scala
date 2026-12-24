@@ -54,8 +54,9 @@ case class Trap() extends Bundle {
 /** Machine-mode control and status registers: traps, interrupt enables, counters.
   *
   * @param retiredBits enough bits for the most instructions that can finish in one cycle
+  * @param compressed  there are compressed instructions, so a program may continue at any even address
   */
-class CsrFile(retiredBits: Int = 2) extends Component {
+class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Component {
   val io = new Bundle {
     val address   = in UInt (12 bits)
     val readData  = out Bits (32 bits)
@@ -115,7 +116,7 @@ class CsrFile(retiredBits: Int = 2) extends Component {
       io.readData(7)            := previousInterruptsOn
       io.readData(12 downto 11) := B"11" // MPP: machine mode is the only mode
     }
-    is(Csr.MISA) { io.readData := B(0x40001100L, 32 bits) } // RV32, I and M
+    is(Csr.MISA) { io.readData := B(0x40001100L | (if (compressed) 1 << 2 else 0), 32 bits) } // RV32, I, M, and C
     is(Csr.MIE) {
       io.readData(7)  := timerEnable
       io.readData(11) := externalEnable
@@ -150,7 +151,7 @@ class CsrFile(retiredBits: Int = 2) extends Component {
       }
       is(Csr.MTVEC) { mtvec := (data(31 downto 2) ## B"00").asUInt } // direct mode only
       is(Csr.MSCRATCH) { mscratch := data }
-      is(Csr.MEPC) { mepc := (data(31 downto 2) ## B"00").asUInt }
+      is(Csr.MEPC) { mepc := (data(31 downto 2) ## (if (compressed) data(1) else False) ## B"0").asUInt }
       is(Csr.MCAUSE) {
         causeInterrupt := data(31)
         causeCode      := data(3 downto 0).asUInt

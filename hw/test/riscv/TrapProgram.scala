@@ -1,5 +1,6 @@
 package riscv
 
+import riscv.cpu.Extensions
 import riscv.soc.MemoryMap
 import riscv.software._
 
@@ -14,12 +15,27 @@ object TrapProgram {
   val HANDLER = 4
   private val DATA = 0x3000
 
-  def apply(seed: Int, length: Int, repeats: Int): Seq[BigInt] = {
-    val random = new Random(seed)
-    val asm    = new Assembler
+  /** In a trap handler: moves `pc`, an address, past the instruction there. */
+  def skipInstruction(asm: Assembler, pc: Int, extensions: Extensions): Unit = {
+    import asm._
+    if (extensions.compressed) { // it is as long as its first two bits say
+      lhu(Reg.a6, 0, pc)
+      andi(Reg.a6, Reg.a6, 3)
+      li(Reg.a7, 3)
+      addi(pc, pc, 2)
+      bne(Reg.a6, Reg.a7, "wasShort")
+      addi(pc, pc, 2)
+      label("wasShort")
+    } else addi(pc, pc, 4)
+  }
+
+  def apply(seed: Int, length: Int, repeats: Int, extensions: Extensions = Extensions()): Seq[BigInt] = {
+    val random  = new Random(seed)
+    val variant = new ProgramVariant(seed, extensions)
+    val asm     = variant.assembler
     import asm._
 
-    def register = random.nextInt(8)
+    def register = variant.register(random.nextInt(8))
     val base     = Reg.s0
     val uart     = Reg.s1
     val counter  = Reg.s2
@@ -38,7 +54,7 @@ object TrapProgram {
       word((((offset >> 20) & 1L) << 31) | (((offset >> 1) & 0x3ffL) << 21) | (((offset >> 11) & 1L) << 20) |
         (((offset >> 12) & 0xffL) << 12) | (rd << 7) | 0x6f)
 
-    j("start")
+    fullLength(j("start"))
     require(here == HANDLER)
     // The handler uses registers the program never touches.
     csr(2, Reg.s4, 0x342, 0) // mcause: the test bench looks at this one
@@ -47,7 +63,7 @@ object TrapProgram {
     csr(2, Reg.s7, 0xb02, 0) // minstret
     csr(2, Reg.s11, 0x300, 0) // mstatus
     blt(Reg.s4, Reg.zero, "return") // an interrupt returns to the same instruction
-    addi(Reg.s5, Reg.s5, 4)
+    skipInstruction(asm, Reg.s5, extensions)
     csr(1, 0, 0x341, Reg.s5)
     label("return")
     mret()
@@ -56,7 +72,8 @@ object TrapProgram {
     li(base, DATA)
     li(uart, MemoryMap.UART)
     for (_ <- 0 until 18) sw(Reg.zero, 0, uart)
-    for (r <- 1 until 8) li(r, constant)
+    for (r <- 1 until 8) li(variant.register(r), constant)
+    if (extensions.compressed) for (r <- Seq(Reg.t1, Reg.t2)) li(r, 0) // the functions below use these
     li(Reg.s8, 0x880)
     li(Reg.s9, 0x80)
     li(Reg.s10, 0x800)
@@ -74,8 +91,18 @@ object TrapProgram {
       case 3 => sw(register, random.nextInt(32) & ~3, base)
     }
 
+    // Where a jump by 6 bytes would be misaligned, or else goes right behind this.
+    def middle(): Unit = if (extensions.compressed) half(0x0001) // C.NOP
+
     for (i <- 0 until length) {
       label(s"step$i")
+      if (extensions.compressed) random.nextInt(25) match {
+        case 0 => variant.overlapping(asm)
+        case 1 => // patterns without a meaning, and C.EBREAK
+          half(Seq(0x0000, 0x2000, 0x6000, 0x8000, 0xa000, 0xe000, 0x6101, 0x6081, 0x9001, 0x9c01, 0x9c41, 0x1002, 0x2002, 0x4002,
+            0x6002, 0x8002, 0x9002, 0xa002, 0xe002)(random.nextInt(19)))
+        case _ =>
+      }
       val forward = s"step${math.min(i + 1 + random.nextInt(4), length)}"
       random.nextInt(100) match {
         case n if n < 20 =>
@@ -160,11 +187,12 @@ object TrapProgram {
             case 6  => sWord(random.nextInt(32) | 1, register, base, 1)
             case 7  => iWord(random.nextInt(32), base, Seq(3, 6, 7)(random.nextInt(3)), register, 0x03) // no such load
             case 8  => sWord(random.nextInt(32), register, base, 3 + random.nextInt(5))          // no such store
-            case 9  => jWord(register, 6)                                                        // misaligned JAL
-            case 10 => bWord(Seq(0, 1, 4, 5, 6, 7)(random.nextInt(6)), register, register, 6)    // misaligned if taken
+            case 9  => jWord(register, 6); middle()                                                  // misaligned JAL
+            case 10 => bWord(Seq(0, 1, 4, 5, 6, 7)(random.nextInt(6)), register, register, 6); middle() // misaligned if taken
             case 11 =>
               auipc(Reg.t6, 0)
               jalr(register, Reg.t6, 10)
+              middle()
             case 12 => csr(1 + random.nextInt(3), register, 0x123, register) // no such CSR
             case 13 => csr(1, register, Seq(0xc02, 0xc00, 0xf11)(random.nextInt(3)), register) // read-only
             case 14 => csr(4, register, 0x340, register)
@@ -183,10 +211,12 @@ object TrapProgram {
           bnez(Reg.t3, s"loop$i")
         case _ => // MRET to the next instruction
           csr(7, 0, 0x300, 8)
-          auipc(Reg.t6, 0)
-          addi(Reg.t6, Reg.t6, 16)
-          csr(1, 0, 0x341, Reg.t6)
-          mret()
+          fullLength {
+            auipc(Reg.t6, 0)
+            addi(Reg.t6, Reg.t6, 16)
+            csr(1, 0, 0x341, Reg.t6)
+            mret()
+          }
       }
     }
     label(s"step$length")

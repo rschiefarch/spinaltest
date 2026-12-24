@@ -1,5 +1,6 @@
 package riscv
 
+import riscv.cpu.Extensions
 import riscv.soc.MemoryMap
 import riscv.software._
 
@@ -14,13 +15,14 @@ import scala.util.Random
 object StressProgram {
   private val DATA = 0x3000
 
-  def apply(seed: Int, passages: Int = 45, repeats: Int = 4): Seq[BigInt] = {
-    val random = new Random(seed)
-    val asm    = new Assembler
+  def apply(seed: Int, passages: Int = 45, repeats: Int = 4, extensions: Extensions = Extensions()): Seq[BigInt] = {
+    val random  = new Random(seed)
+    val variant = new ProgramVariant(seed, extensions)
+    val asm     = variant.assembler
     import asm._
     import Reg.{s0 => base, s1 => uart, s2 => counter, s3 => gpio, t3 => slow, t4 => late, t5 => address, _}
 
-    def register = 1 + random.nextInt(7) // x1 to x7
+    def register = variant.register(1 + random.nextInt(7)) // x1 to x7
     def offset   = random.nextInt(24)
     def aligned  = offset & ~3
 
@@ -46,7 +48,7 @@ object StressProgram {
       if (random.nextInt(4) == 0) mul(register, register, register)
       else alu(0, random.nextInt(8), register, register, register)
 
-    j("start")
+    fullLength(j("start"))
     require(here == TrapProgram.HANDLER)
     csrr(s4, 0x342)
     csrr(s5, 0x341)
@@ -54,7 +56,7 @@ object StressProgram {
     csrr(s7, 0xb02)
     csrr(s11, 0x300)
     blt(s4, zero, "return")
-    addi(s5, s5, 4)
+    TrapProgram.skipInstruction(asm, s5, extensions)
     csrw(0x341, s5)
     label("return")
     mret()
@@ -63,8 +65,8 @@ object StressProgram {
     li(base, DATA)
     li(uart, MemoryMap.UART)
     li(gpio, MemoryMap.GPIO)
-    for (r <- 1 until 8) li(r, random.nextInt())
-    for (i <- 0 until 16) sw(1 + i % 7, 4 * i, base)
+    for (r <- 1 until 8) li(variant.register(r), random.nextInt())
+    for (i <- 0 until 16) sw(variant.register(1 + i % 7), 4 * i, base)
     li(s4, TrapProgram.HANDLER)
     csrw(0x305, s4)
     li(s8, 0x880)

@@ -53,7 +53,7 @@ class LockstepTest extends AnyFunSuite {
     core <- SocBench.fiveStageNoPredictor +: SocBench.cores
     seed <- 1 to 40
   } test(s"$core, random program $seed matches the reference model") {
-    val program = RandomProgram(seed, length = 500, repeats = 5)
+    val program = RandomProgram(seed, length = 500, repeats = 5, core.config.pipeline.extensions)
     val model   = new ReferenceModel(program, SocBench.ramBytes)
     core.run(s"random$seed", program, maxCycles = 60000, seed) { soc =>
       var retired = 0
@@ -78,7 +78,7 @@ class TrapLockstepTest extends AnyFunSuite {
     slowBus <- Seq(false, true)
     seed    <- 1 to 20
   } test(s"$core, random program $seed with traps matches the model${if (slowBus) ", slow bus" else ""}") {
-    val stats = core.lockstep(s"traps${seed}_$slowBus", TrapProgram(seed, length = 500, repeats = 4), seed,
+    val stats = core.lockstep(s"traps${seed}_$slowBus", TrapProgram(seed, length = 500, repeats = 4, core.extensions), seed,
       interrupts = true, holds = slowBus)
     assert(stats.interrupts > 0 && stats.traps.size > 3, s"too little happened: $stats")
   }
@@ -91,7 +91,7 @@ class StressLockstepTest extends AnyFunSuite {
     seed <- 1 to 24
   } test(s"$core, stress program $seed matches the model") {
     val slowBus = seed % 3 == 0
-    val stats   = core.lockstep(s"stress$seed", StressProgram(seed), seed, interrupts = seed % 2 == 0, holds = slowBus)
+    val stats   = core.lockstep(s"stress$seed", StressProgram(seed, extensions = core.extensions), seed, interrupts = seed % 2 == 0, holds = slowBus)
     assert(stats.retired > 1500, s"too little happened: $stats")
   }
 
@@ -115,7 +115,7 @@ class WildLockstepTest extends AnyFunSuite {
     (hold, h) <- Seq(BusHold.never, BusHold.sometimes, BusHold.mostly, BusHold.bursts, BusHold.oneIn31).zipWithIndex
   } test(s"$core, wild program with $mix, on $hold") {
     val seed  = 10 * m + h + 1
-    val stats = core.lockstepWith(s"wild_${m}_$h", WildProgram(seed, mix), seed, interrupts((m + h) % 3), hold, maxCycles = 1500000)
+    val stats = core.lockstepWith(s"wild_${m}_$h", WildProgram(seed, mix, extensions = core.extensions), seed, interrupts((m + h) % 3), hold, maxCycles = 1500000)
     assert(stats.retired > 1000, s"too little happened: $stats")
   }
 }
@@ -189,7 +189,7 @@ class TrapTest extends AnyFunSuite {
         "store that does not exist" -> (0x23L | (3 << 12) | (s3 << 15) | (t1 << 20))
       ))
       expectTrap(name, Cause.ILLEGAL, Some(encoding)) { asm => asm.label("fault"); asm.word(encoding) }
-    expectTrap("misaligned jump", Cause.FETCH_MISALIGNED, Some(0x102)) { asm =>
+    if (!core.config.pipeline.extensions.compressed) expectTrap("misaligned jump", Cause.FETCH_MISALIGNED, Some(0x102)) { asm =>
       asm.label("fault"); asm.jalr(s2, s3, 1)
     }
 

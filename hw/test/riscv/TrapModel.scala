@@ -1,5 +1,7 @@
 package riscv
 
+import riscv.cpu.Extensions
+
 import scala.collection.mutable
 
 /** One data-bus access, as the processor must perform it: exactly once, in program order. */
@@ -10,9 +12,12 @@ case class Access(address: Long, write: Boolean, mask: Int, data: Long) {
 
 /** A second reference model, with what [[ReferenceModel]] leaves out: CSRs, traps and
   * interrupts. A reviewer wrote it separately from the hardware, so that the two are
-  * unlikely to share a mistake.
+  * unlikely to share a mistake. (The extensions beyond RV32IM were added later, by the author of the hardware, from
+  * the specification.)
   */
-class TrapModel(program: Seq[BigInt], ramBytes: Int) {
+class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
+  import extensions.compressed
+
   val ram = new Array[Byte](ramBytes)
   val x   = new Array[Int](32)
   var pc  = 0
@@ -61,7 +66,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int) {
 
   private def readCsr(a: Int, rd: Int): Int = a match {
     case 0x300 => b(mie, 3) | b(mpie, 7) | (3 << 11)
-    case 0x301 => 0x40001100
+    case 0x301 => 0x40001100 | b(compressed, 2)
     case 0x304 => b(mtie, 7) | b(meie, 11)
     case 0x305 => mtvec
     case 0x340 => mscratch
@@ -83,7 +88,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int) {
       case 0x304 => mtie = (v & 0x80) != 0; meie = (v & 0x800) != 0
       case 0x305 => mtvec = v & ~3
       case 0x340 => mscratch = v
-      case 0x341 => mepc = v & ~3
+      case 0x341 => mepc = v & (if (compressed) ~1 else ~3)
       case 0x342 => causeInterrupt = v < 0; causeCode = v & 15
       case 0x343 => mtval = v
       case 0xb02 => minstret = (minstret & 0xffffffff00000000L) | u(v); return true
@@ -101,8 +106,10 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int) {
   }
 
   private def execute(): Option[Retired] = {
-    require(inRam(pc) && (pc & 3) == 0, f"model: pc $pc%08x")
-    val i      = read(pc, 4)
+    require(inRam(pc) && (pc & (if (compressed) 1 else 3)) == 0, f"model: pc $pc%08x")
+    val length = if (compressed && (read(pc, 2) & 3) != 3) 2 else 4
+    // One without a meaning stays as it is: 16 bits, whose opcode is not one of those below.
+    val i      = if (length == 4) read(pc, 4) else CompressedModel.expand(read(pc, 2)).getOrElse(read(pc, 2))
     val opcode = i & 0x7f
     val rd     = (i >>> 7) & 31
     val funct3 = (i >>> 12) & 7
@@ -112,7 +119,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int) {
     val bv     = x((i >>> 20) & 31)
     val immI   = i >> 20
     val here   = pc
-    var next   = pc + 4
+    var next   = pc + length
     var countsAsRetired = true
 
     def trap(code: Int, value: Int, name: String): Option[Retired] = {
@@ -123,7 +130,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int) {
     }
     def illegal = trap(2, i, "illegal")
     def jump(target: Int): Option[Option[Int]] =
-      if ((target & 2) != 0) None else { next = target; Some(Some(here + 4)) }
+      if (!compressed && (target & 2) != 0) None else { next = target; Some(Some(here + length)) }
 
     // Some(Some(v)): writes v to rd. Some(None): no register result. None: trapped.
     val outcome: Option[Option[Int]] = opcode match {
@@ -153,7 +160,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int) {
           case None        => illegal; None
           case Some(false) => Some(None)
           case Some(true)  =>
-            if (((here + offset) & 2) != 0) { trap(0, here + offset, "misaligned jump"); None }
+            if (!compressed && ((here + offset) & 2) != 0) { trap(0, here + offset, "misaligned jump"); None }
             else { next = here + offset; Some(None) }
         }
       case 0x03 =>

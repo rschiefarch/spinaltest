@@ -62,7 +62,8 @@ object Interrupts {
 class TrapBench(val name: String, pipeline: Pipeline) {
   override def toString: String = name
 
-  val ramBytes = 16 * 1024
+  val ramBytes   = 16 * 1024
+  val extensions = pipeline.extensions
   private val config = SocConfig(clocksPerBit = 8, ramBytes = ramBytes, pipeline = pipeline)
 
   lazy val compiled: SimCompiled[TrapSoc] = {
@@ -99,7 +100,7 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       dut.clockDomain.forkStimulus(period = 10)
       dut.clockDomain.waitSampling()
 
-      val model      = new TrapModel(program, ramBytes)
+      val model      = new TrapModel(program, ramBytes, extensions)
       val random     = new Random(seed * 7919 + 1)
       val busSeen    = mutable.Queue[Access]()
       var retired    = 0

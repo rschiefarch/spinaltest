@@ -1,5 +1,6 @@
 package riscv
 
+import riscv.cpu.Extensions
 import riscv.soc.MemoryMap
 import riscv.software._
 
@@ -10,16 +11,60 @@ import scala.util.Random
   * pipelines go wrong. The whole program repeats a few times with changing data, so
   * the branch predictor meets each branch again, and is sometimes wrong about it.
   */
+/** What the generators of random programs share when there are extensions to use. */
+class ProgramVariant(seed: Int, extensions: Extensions) {
+  private val random = new Random(seed * 104729 + 17)
+
+  /** Some programs have no compressed instructions, some have as many as possible, most are mixed. */
+  private val density = if (extensions.compressed) Seq(0, 50, 80, 100)(seed & 3) else 0
+
+  val assembler = new Assembler(_ => density > 0 && random.nextInt(100) < density)
+
+  /** Most compressed instructions can name only x8 to x15. So use these instead of x1 to x7, except the two link registers. */
+  def register(n: Int): Int = if (extensions.compressed) Seq(0, Reg.ra, Reg.t0, 11, 12, 13, 14, 15)(n) else n
+
+  /** Only for compressed instructions: enters code in the middle of an instruction, where another one happens to start.
+    * What is there depends on where one begins to read, and the branch predictor sees both.
+    */
+  def overlapping(asm: Assembler): Unit = {
+    def r = register(1 + random.nextInt(7))
+    val (a, b) = (r, r)
+    asm.half(6 << 7 | random.nextInt(2) << 12 | 0x63 | (a & 1) << 15) // BEQ or BNE a, b, to the middle of the next one
+    asm.half(a >> 1 | b << 4)
+    random.nextInt(4) match {
+      case 0 => // LUI, or its upper half: an ADDI
+        asm.half(r << 7 | 0x37)
+        asm.half(r << 7 | (1 + random.nextInt(31)) << 2 | 1)
+      case 1 => // LUI, or its upper half: a jump over the next one
+        asm.half(r << 7 | 0x37)
+        asm.half(0xa011) // C.J +4
+        asm.half(r << 7 | 1 << 2 | 1)
+      case 2 => // LUI, or its upper half: a branch over the next one
+        asm.half(r << 7 | 0x37)
+        asm.half(0xc011 | random.nextInt(2) << 13 | (3 + random.nextInt(5)) << 7) // C.BEQZ or C.BNEZ +4
+        asm.half(r << 7 | 1 << 2 | 1)
+      case 3 => // LUI, LUI, NOP; or a branch from the middle of the first to the middle of the second, NOP, NOP
+        val (c, d) = (14 + random.nextInt(2), 11)
+        asm.half(r << 7 | 0x37)
+        asm.half((c & 1) << 15 | Seq(0, 1, 4, 5, 6, 7)(random.nextInt(6)) << 12 | (8 >> 1) << 8 | 0x63)
+        asm.half(d << 4 | c >> 1)
+        asm.half(0x0001)
+        asm.half(0x0001)
+    }
+  }
+}
+
 object RandomProgram {
   val DONE = 0x600d
   private val DATA = 0x3000 // well above the program
 
-  def apply(seed: Int, length: Int, repeats: Int): Seq[BigInt] = {
-    val random = new Random(seed)
-    val asm    = new Assembler
+  def apply(seed: Int, length: Int, repeats: Int, extensions: Extensions = Extensions()): Seq[BigInt] = {
+    val random  = new Random(seed)
+    val variant = new ProgramVariant(seed, extensions)
+    val asm     = variant.assembler
     import asm._
 
-    def register = random.nextInt(8) // x0 to x7, so x0 gets tested too
+    def register = variant.register(random.nextInt(8)) // x0 to x7, so x0 gets tested too
     val base     = Reg.s0
     val uart     = Reg.s1
     val counter  = Reg.s2
@@ -29,12 +74,14 @@ object RandomProgram {
     li(base, DATA)
     li(uart, MemoryMap.UART)
     for (_ <- 0 until 18) sw(Reg.zero, 0, uart) // fill the FIFO, so later sends must wait
-    for (r <- 1 until 8) li(r, constant)
+    for (r <- 1 until 8) li(variant.register(r), constant)
+    if (extensions.compressed) for (r <- Seq(Reg.t1, Reg.t2)) li(r, 0) // the functions below use these
 
     li(counter, repeats)
     label("again")
     for (i <- 0 until length) {
       label(s"step$i")
+      if (extensions.compressed && random.nextInt(20) == 0) variant.overlapping(asm)
       random.nextInt(100) match {
         case n if n < 25 => // register-register, including SUB and SRA
           val funct3 = random.nextInt(8)

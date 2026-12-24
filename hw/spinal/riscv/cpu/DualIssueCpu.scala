@@ -16,7 +16,7 @@ case class IssueFacts() extends Bundle {
 }
 
 object IssueFacts {
-  def apply(instruction: Bits, control: Control): IssueFacts = {
+  def apply(instruction: Bits, control: Control, broken: Bool): IssueFacts = {
     val isDivide = control.isMulDiv && instruction(14)
     val facts    = new IssueFacts()
     facts.readsRs1       := control.readsRs1
@@ -27,7 +27,7 @@ object IssueFacts {
     facts.late           := control.isLoad || control.isCsr || facts.isMultiply
     facts.veryLate       := (control.isLoad && instruction(13 downto 12) =/= 2) || facts.isMultiply
     facts.isBranchOrJump := control.isBranch || control.isJal || control.isJalr
-    facts.alwaysAlone    := control.illegal || control.isCsr || control.isEcall || control.isEbreak ||
+    facts.alwaysAlone    := broken || control.illegal || control.isCsr || control.isEcall || control.isEbreak ||
       control.isMret || isDivide
     facts
   }
@@ -38,11 +38,11 @@ object IssueFacts {
   * Read [[SevenStageCpu]] first. Two things are different. There is one more stage:
   *
   * {{{
-  *   Fetch 1 -> Fetch 2 -> [queue] -> Decode -> Issue -> Execute -> Memory 1 -> Memory 2 -> Writeback
+  *   Fetch 1 -> Fetch 2 -> [queue] -> Align -> [queue] -> Decode -> Issue -> Execute -> Memory 1 -> Memory 2 -> Writeback
   * }}}
   *
   * Choosing which instructions may go is slow, so it has a stage of its own, Issue, which
-  * works on instructions that are already decoded. A wrong branch guess costs five cycles.
+  * works on instructions that are already decoded. A wrong branch guess costs six cycles.
   *
   * A load reads RAM straight from Execute, before anyone knows whether it is allowed, or whether the address is RAM at
   * all: reading does no harm. So the word arrives in Memory 1, and an instruction that needs it
@@ -82,7 +82,7 @@ class DualIssueCpu(
   // ------------------------------------------------------------------
 
   case class Decoded() extends Bundle {
-    val fetched = FetchedInstruction()
+    val fetched = AlignedInstruction()
     val control = Control()
     val facts   = IssueFacts()
   }
@@ -110,7 +110,9 @@ class DualIssueCpu(
   case class Issued() extends Bundle {
     val pc          = UInt(32 bits)
     val instruction = Bits(32 bits)
-    val guessedNext = UInt(32 bits)
+    val compressed   = Bool()
+    val guessedTaken = Bool()
+    val broken       = Bool()
     val control     = Control()
     val writesRd    = Bool() // already false for x0
     val late        = Bool() // the result is not ready before Memory 2...
@@ -129,6 +131,7 @@ class DualIssueCpu(
   val execute = new Area {
     val valid         = Vec.fill(2)(RegInit(False))
     val lanes         = Vec.fill(2)(Reg(Issued()))
+    val guessedTarget = Reg(UInt(32 bits)) // of the instruction in the group that jumps, if Fetch thought that one does
     val afterDataWait = RegInit(False) // for performance counting only
   }
 
@@ -158,15 +161,17 @@ class DualIssueCpu(
 
     // The branch unit is shared too. When the group has no branch, it still checks that
     // Fetch went on to the instruction after lane 1.
+    val mispredicted     = Reg(Bool()) // Fetch went on at the wrong place
+    val strayGuess       = Reg(Bool()) // Fetch saw a branch where there is none
+    val broken           = Reg(Bool()) // lane 1 has only a part of an instruction: see AlignedInstruction
     val branchInLane0    = Reg(Bool())
     val isBranchOrJump   = Reg(Bool())
     val isConditional    = Reg(Bool())
     val isCall, isReturn = Reg(Bool())
-    val branchPc         = Reg(UInt(32 bits))
+    val branchPc         = Reg(UInt(32 bits)) // of the last halfword
     val taken            = Reg(Bool())
     val target           = Reg(UInt(32 bits))
     val following        = Reg(UInt(32 bits))
-    val guessedNext      = Reg(UInt(32 bits))
 
     // Only lane 1 can do these.
     val isCsr, csrIsWrite = Reg(Bool())
@@ -260,16 +265,15 @@ class DualIssueCpu(
     val younger = memory1.lanes(1)
 
     // ---- Was the guess right? ----
-    val next         = memory1.taken ? memory1.target | memory1.following
-    val mispredicted = next =/= memory1.guessedNext
-    val cancelLane1  = memory1.branchInLane0 && mispredicted
+    val next        = memory1.taken ? memory1.target | memory1.following
+    val cancelLane1 = memory1.branchInLane0 && memory1.mispredicted
 
     // ---- Traps: before the whole group, or only before lane 1 ----
-    val misalignedTarget = memory1.taken && memory1.target(1)
-    val trapInLane0      = memory1.valid(0) && (older.misalignedAccess || (memory1.branchInLane0 && misalignedTarget))
-    val trapInLane1      = memory1.exception || younger.misalignedAccess || (!memory1.branchInLane0 && misalignedTarget)
-    val trapBeforeGroup  = memory1.interrupted || trapInLane0
-    val trap             = trapBeforeGroup || (trapInLane1 && !cancelLane1)
+    // (There are no misaligned jumps: an instruction may start at any even address.)
+    val trapInLane0     = memory1.valid(0) && older.misalignedAccess
+    val trapInLane1     = memory1.exception || younger.misalignedAccess
+    val trapBeforeGroup = memory1.interrupted || trapInLane0
+    val trap            = trapBeforeGroup || (trapInLane1 && !cancelLane1)
 
     // ---- Loads and stores ----
     val address  = (memory1.memoryInLane1 ? younger.result | older.result).asUInt
@@ -316,12 +320,12 @@ class DualIssueCpu(
     val fire      = memory1.valid(1) && !stall
     val completes = Vec(
       fire && memory1.valid(0) && !trapBeforeGroup,
-      fire && !trapBeforeGroup && !trapInLane1 && !cancelLane1
+      fire && !trapBeforeGroup && !trapInLane1 && !cancelLane1 && !memory1.broken
     )
     val retired   = completes(0).asUInt +^ completes(1).asUInt
 
     // ---- CSRs ----
-    val csr = new CsrFile
+    val csr = new CsrFile(compressed = true)
     csr.io.address           := younger.instruction(31 downto 20).asUInt
     csr.io.timerInterrupt    := io.timerInterrupt
     csr.io.externalInterrupt := io.externalInterrupt
@@ -336,13 +340,9 @@ class DualIssueCpu(
     csr.io.trap.valid     := fire && trap
     csr.io.trap.interrupt := memory1.interrupted
     csr.io.trap.pc        := (trapBeforeGroup && memory1.valid(0)) ? older.pc | younger.pc
-    csr.io.trap.code      := Cause.FETCH_MISALIGNED
-    csr.io.trap.value     := memory1.target.asBits
-    // Lane 0 is older, so its trap comes first. At most one of these applies to it.
-    when(memory1.exception && !trapInLane0) {
-      csr.io.trap.code  := memory1.exceptionCode
-      csr.io.trap.value := memory1.exceptionValue
-    }
+    csr.io.trap.code      := memory1.exceptionCode
+    csr.io.trap.value     := memory1.exceptionValue
+    // Lane 0 is older, so its trap comes first.
     for ((lane, trapsHere) <- Seq(
         younger -> (younger.misalignedAccess && !trapInLane0),
         older   -> (older.misalignedAccess && memory1.valid(0))
@@ -359,7 +359,7 @@ class DualIssueCpu(
 
     // ---- Where does the program go next? ----
     val redirect = Flow(UInt(32 bits))
-    redirect.valid   := fire && (trap || memory1.isMret || memory1.csrIsWrite || mispredicted)
+    redirect.valid   := fire && (trap || memory1.isMret || memory1.csrIsWrite || memory1.mispredicted)
     redirect.payload := trap ? csr.io.trapVector | (memory1.isMret ? csr.io.returnPc | next)
 
     val outcome = Flow(BranchOutcome())
@@ -370,6 +370,10 @@ class DualIssueCpu(
     outcome.taken     := memory1.taken
     outcome.isCall    := memory1.isCall
     outcome.isReturn  := memory1.isReturn
+
+    val forget = Flow(UInt(32 bits))
+    forget.valid   := memory1.strayGuess && fire && !trapBeforeGroup
+    forget.payload := memory1.branchPc
 
     // ---- Hand over to Memory 2 ----
     for (l <- LANES) {
@@ -395,7 +399,7 @@ class DualIssueCpu(
     io.events.mulDivWait   := !memory1.valid(1) && memory1.afterDivideWait
     io.events.dataWait     := !memory1.valid(1) && memory1.afterDataWait
     io.events.branch       := outcome.valid
-    io.events.mispredicted := outcome.valid && mispredicted
+    io.events.mispredicted := outcome.valid && memory1.mispredicted
   }
 
   // ------------------------------------------------------------------
@@ -469,14 +473,26 @@ class DualIssueCpu(
       val instruction = ofBranch(_.in.instruction)
       val control     = ofBranch(_.control)
       val taken       = ofBranch(_.taken)
-      val following   = pc + 4
-      val guessedNext = ofBranch(_.in.guessedNext)
+      val compressed  = ofBranch(_.in.compressed)
+      val broken      = ofBranch(_.in.broken)
+      val guessed     = ofBranch(_.in.guessedTaken)
 
       val isJump   = control.isJal || control.isJalr
       val rd       = instruction(11 downto 7).asUInt
       val rs1Index = instruction(19 downto 15).asUInt
-      val sum      = (control.isJalr ? jalrBase.asUInt | pc) + control.immediate.asUInt
+      val base     = control.isJalr ? jalrBase | pc.asBits
+      val sum      = base.asUInt + control.immediate.asUInt
       val target   = sum(31 downto 1) @@ U"0" // JALR clears bit 0
+
+      // Fetch went to the right place if it was right that this jumps, and where to. (An odd sum counts as wrong. That
+      // costs a little time in a program that asks for it, which no compiler does.)
+      val sameTarget = SumEquals(base, control.immediate, execute.guessedTarget.asBits)
+      val wrong      = (taken =/= guessed) || (taken && !sameTarget) || broken
+
+      // A broken instruction must be fetched again, so what follows it is itself.
+      val length     = broken ? U(0, 3 bits) | (compressed ? U(2, 3 bits) | U(4, 3 bits))
+      val following  = pc + length
+      val lastHalfword = pc | ((compressed || broken) ? U(0, 32 bits) | U(2, 32 bits))
     }
 
     // ---- Lane 1: exceptions other than misaligned loads and stores ----
@@ -536,11 +552,13 @@ class DualIssueCpu(
       memory1.isConditional  := branch.control.isBranch
       memory1.isCall         := branch.isJump && Link.isLink(branch.rd)
       memory1.isReturn       := branch.control.isJalr && Link.isLink(branch.rs1Index) && branch.rs1Index =/= branch.rd
-      memory1.branchPc       := branch.pc
+      memory1.branchPc       := branch.lastHalfword
+      memory1.mispredicted   := branch.wrong
+      memory1.strayGuess     := branch.guessed && !branch.control.isBranch && !branch.isJump
+      memory1.broken         := branch.broken
       memory1.taken          := branch.taken
       memory1.target         := branch.target
       memory1.following      := branch.following
-      memory1.guessedNext    := branch.guessedNext
 
       memory1.isCsr          := control.isCsr
       memory1.csrIsWrite     := csrIsWrite
@@ -610,7 +628,9 @@ class DualIssueCpu(
       val issued = Issued()
       issued.pc          := head.pc
       issued.instruction := head.instruction
-      issued.guessedNext := head.guessedNext
+      issued.compressed   := head.compressed
+      issued.guessedTaken := head.guessedTaken
+      issued.broken       := head.broken
       issued.control     := control
       issued.writesRd    := facts.writesRd
       issued.late        := facts.late
@@ -630,11 +650,11 @@ class DualIssueCpu(
       issued.rs2     := rs2.value
       issued.planRs2 := rs2.plan
 
-      // The result of a jump is its return address, so let the ALU calculate pc + 4. That
+      // The result of a jump is its return address, so let the ALU calculate pc + 4 (or 2). That
       // leaves no room for the rs1 of a JALR, which travels in the unused place of rs2.
       when(control.isJal || control.isJalr) {
         issued.a := head.pc.asBits
-        issued.b := 4
+        issued.b := head.compressed ? B(2, 32 bits) | B(4, 32 bits)
         issued.planA.useDecode()
         issued.planB.useDecode()
         issued.rs2     := rs1.value
@@ -648,8 +668,8 @@ class DualIssueCpu(
       val sameUnit  = (first.facts.isMemory && second.facts.isMemory) ||
         (first.facts.isMultiply && second.facts.isMultiply) ||
         (first.facts.isBranchOrJump && second.facts.isBranchOrJump)
-      // Fetch can in principle guess that an ordinary instruction jumps, if the program has
-      // changed itself. The branch unit notices, but it can check only one of the two.
+      // Fetch may guess that an ordinary instruction jumps. The branch unit notices, but it can
+      // check only one of the two.
       val strayGuess = first.facts.isBranchOrJump ? second.head.guessedTaken | first.head.guessedTaken
       val dependent  = first.facts.writesRd && (
         (second.facts.readsRs1 && second.rs1.index === first.issued.rd) ||
@@ -659,6 +679,9 @@ class DualIssueCpu(
       val allowed    = second.valid && !second.dataWait && !first.facts.alwaysAlone && !second.facts.alwaysAlone &&
         !sameUnit && !dependent && !strayGuess
     }
+
+    // At most one of a pair has a guess to look up.
+    val guess = (first.head.guessedTaken || !pairing.allowed) ? first.head.guess | second.head.guess
 
     val ready = first.valid && !first.dataWait
     val go    = ready && !executeLogic.stall
@@ -680,14 +703,15 @@ class DualIssueCpu(
   // ------------------------------------------------------------------
   // Decode: keep the two waiting places filled from the queue.
   // ------------------------------------------------------------------
-  val fetchUnit = new FetchUnit(resetVector, predictorEntries, returnStackDepth, historyEntries)
+  val fetchUnit = new DualFetchUnit(resetVector, predictorEntries, returnStackDepth, historyEntries)
   io.iBus <> fetchUnit.io.iBus
   fetchUnit.io.redirect << memory1Logic.redirect
   fetchUnit.io.outcome << memory1Logic.outcome
-  if (historyEntries > 0) {
-    fetchUnit.io.outcomeIsConditional := memory1.isConditional
-    fetchUnit.io.outcomeWasWrong      := memory1Logic.mispredicted
-  }
+  fetchUnit.io.outcomeIsConditional := memory1.isConditional
+  fetchUnit.io.outcomeWasWrong      := memory1.mispredicted
+  fetchUnit.io.forget << memory1Logic.forget
+  fetchUnit.io.guess  := issueLogic.guess
+  when(!executeLogic.stall) { execute.guessedTarget := fetchUnit.io.target }
 
   val decodeLogic = new Area {
     val decoded = Vec(fetchUnit.io.heads.map { head =>
@@ -696,7 +720,7 @@ class DualIssueCpu(
       val result = Decoded()
       result.fetched := head.payload
       result.control := decoder.io.control
-      result.facts   := IssueFacts(head.instruction, decoder.io.control)
+      result.facts   := IssueFacts(head.instruction, decoder.io.control, head.broken)
       result
     })
     val available = Vec(fetchUnit.io.heads.map(_.valid))

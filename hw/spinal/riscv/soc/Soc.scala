@@ -15,10 +15,14 @@ object MemoryMap {
 }
 
 /** Which processor to build. */
-sealed trait Pipeline
+sealed trait Pipeline {
+  def extensions: Extensions = Extensions() // to RV32IM
+}
 case object FiveStage  extends Pipeline // the easiest to follow
 case object SevenStage extends Pipeline // a faster clock
-case object DualIssue  extends Pipeline // eight stages, up to two instructions per cycle
+case object DualIssue  extends Pipeline { // nine stages, up to two instructions per cycle
+  override def extensions: Extensions = Extensions(compressed = true)
+}
 
 /** Up to four instructions per cycle, in any order that gives the right result. */
 case class OutOfOrder(core: OooConfig = OooConfig()) extends Pipeline
@@ -28,7 +32,7 @@ case class SocConfig(
     ramBytes: Int = 16 * 1024,
     predictorEntries: Int = 32, // 0 builds the CPU without a branch predictor
     returnStackDepth: Int = 8,  // 0 builds the predictor without a return stack
-    historyEntries: Int = 256,  // of each branch history table, for the dual-issue CPU; 0 builds it without
+    historyEntries: Int = 256,  // of each branch history table, for the dual-issue CPU
     program: Seq[BigInt] = Nil,
     pipeline: Pipeline = DualIssue
 )

@@ -72,8 +72,14 @@ class ReturnStack(depth: Int) extends Component {
   * but can never give a wrong result.
   *
   * @param indexLow the lowest pc bit that tells entries apart
+  * @param tagBits  how much of the rest of the pc each entry keeps. With less than all of it, an entry can
+  *                 be mistaken for another branch's, or for one where there is none: that must be allowed to happen.
+  * @param tellsHalf for compressed instructions. An entry then belongs to the 32-bit word in which a branch ends,
+  *                 and says in which half of it. The `pc` in the outcome must be the address of a branch's last halfword.
   */
-class BranchTable(entries: Int, indexLow: Int = 2, tellsHit: Boolean = false) extends Component {
+class BranchTable(
+    entries: Int, indexLow: Int = 2, tellsHit: Boolean = false, tagBits: Int = 32, tellsHalf: Boolean = false
+) extends Component {
   require(isPow2(entries) && entries >= 2, "the number of entries must be a power of two")
 
   val io = new Bundle {
@@ -83,19 +89,23 @@ class BranchTable(entries: Int, indexLow: Int = 2, tellsHit: Boolean = false) ex
     val isCall   = out Bool ()
     val isReturn = out Bool ()
     val hit      = if (tellsHit) out Bool () else null // this branch is known, whichever way it goes
+    val half     = if (tellsHalf) out Bool () else null
+    val forget   = if (tellsHalf) in Bool () else null // with an outcome: there is no branch there, so drop the entry
     val outcome  = slave Flow (BranchOutcome())
   }
 
   private val indexBits = log2Up(entries)
   private def indexOf(pc: UInt) = pc(indexLow, indexBits bits)
-  private def tagOf(pc: UInt)   = pc(31 downto indexLow + indexBits)
+  private val tagWidth  = tagBits min (32 - indexLow - indexBits)
+  private def tagOf(pc: UInt)   = pc(indexLow + indexBits, tagWidth bits)
 
   private case class Entry() extends Bundle {
-    val tag      = UInt(32 - indexLow - indexBits bits) // tells apart branches that share an index
+    val tag      = UInt(tagWidth bits) // tells apart branches that share an index
     val target   = UInt(32 bits)
     val counter  = UInt(2 bits)
     val isCall   = Bool()
     val isReturn = Bool()
+    val half     = if (tellsHalf) Bool() else null
   }
 
   private val table = Mem(Entry(), entries)
@@ -106,6 +116,7 @@ class BranchTable(entries: Int, indexLow: Int = 2, tellsHit: Boolean = false) ex
     val hit   = used(indexOf(io.pc)) && entry.tag === tagOf(io.pc)
     io.taken    := hit && entry.counter.msb
     if (tellsHit) io.hit := hit
+    if (tellsHalf) io.half := entry.half
     io.target   := entry.target
     io.isCall   := entry.isCall
     io.isReturn := entry.isReturn
@@ -115,13 +126,15 @@ class BranchTable(entries: Int, indexLow: Int = 2, tellsHit: Boolean = false) ex
     val outcome = io.outcome.payload
     val index   = indexOf(outcome.pc)
     val old     = table.readAsync(index)
-    val known   = used(index) && old.tag === tagOf(outcome.pc)
+    val known   = used(index) && old.tag === tagOf(outcome.pc) &&
+      (if (tellsHalf) old.half === outcome.pc(1) else True)
 
     val updated = Entry()
     updated.tag      := tagOf(outcome.pc)
     updated.target   := outcome.taken ? outcome.target | old.target
     updated.isCall   := outcome.isCall
     updated.isReturn := outcome.isReturn
+    if (tellsHalf) updated.half := outcome.pc(1)
     updated.counter  := 2 // a new entry starts at weakly taken
     when(known) {
       when(outcome.taken) {
@@ -135,6 +148,7 @@ class BranchTable(entries: Int, indexLow: Int = 2, tellsHit: Boolean = false) ex
     val write = io.outcome.valid && (known || outcome.taken)
     table.write(index, updated, enable = write)
     when(write) { used(index) := True }
+    if (tellsHalf) when(io.outcome.valid && io.forget) { used(index) := False }
   }
 }
 

@@ -3,6 +3,9 @@ package riscv.cpu
 import spinal.core._
 import spinal.lib._
 
+/** What a processor understands besides RV32IM and the CSR instructions. */
+case class Extensions(compressed: Boolean = false)
+
 /** One finished instruction. The tests compare these with a software model. */
 case class RetireTrace() extends Bundle {
   val pc          = UInt(32 bits)
