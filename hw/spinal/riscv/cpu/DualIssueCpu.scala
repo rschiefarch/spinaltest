@@ -164,7 +164,6 @@ class DualIssueCpu(
     def funct3: Bits     = instruction(14 downto 12)
     def isMemory: Bool   = control.isLoad || control.isStore
     def isMultiply: Bool = control.isMulDiv && !funct3(2)
-    def usesFactors: Bool = isMultiply || control.isBitOp
     def isDivide: Bool   = control.isMulDiv && funct3(2)
   }
 
@@ -181,6 +180,8 @@ class DualIssueCpu(
     val lanes         = Vec.fill(2)(Reg(Issued()))
     val guessedTarget = Reg(UInt(32 bits)) // of the instruction in the group that jumps, if Fetch thought that one does
     val float         = floatingPoint generate Reg(FloatCommand()) // of the one that uses it. A group never has two.
+    // Which lane uses the shared units? If neither does, lane 1 may as well.
+    val memoryInLane0, multiplyInLane0, branchInLane0 = Reg(Bool())
     val divides       = RegInit(False) // lane 1 has a division that is not done, so the pipeline waits
     val afterDataWait = RegInit(False) // for performance counting only
   }
@@ -534,26 +535,22 @@ class DualIssueCpu(
         default -> (offset =/= 0)
       )
 
-      val isJump = control.isJal || control.isJalr
+      val isJump    = control.isJal || control.isJalr
       // Compare in both lanes and choose afterwards: that is faster than the other way round.
-      val taken  = isJump || (control.isBranch && BranchCondition(in.funct3, a, rs2))
+      val condition = BranchCondition(in.funct3, a, rs2)
     }
     val lanes   = LANES.map(new Lane(_))
     val older   = lanes(0)
     val younger = lanes(1)
 
-    // ---- Which lane uses the shared units? ----
-    val control       = younger.control
-    val memoryLane    = (older.valid && older.in.isMemory) ? U(0, 1 bits) | U(1, 1 bits)
-    val multiplyLane  = (older.valid && older.in.usesFactors) ? U(0, 1 bits) | U(1, 1 bits)
-    val branchInLane0 = older.valid && (older.control.isBranch || older.isJump)
-    def pick[T <: Data](lane: UInt, value: Lane => T): T = lane.asBool ? value(younger) | value(older)
+    val control = younger.control
+    def pick[T <: Data](isInLane0: Bool, value: Lane => T): T = isInLane0 ? value(older) | value(younger)
 
     // ---- Read RAM, in case this is a load from there ----
     // Only the offset of a load can come from the instruction, so `b` needs no forwarding.
     val access = new Area {
-      val base        = pick(memoryLane, _.a)
-      val offset      = pick(memoryLane, _.in.b)
+      val base        = pick(execute.memoryInLane0, _.a)
+      val offset      = pick(execute.memoryInLane0, _.in.b)
       val address     = base.asUInt + offset.asUInt
       io.ramBus.readAddress := address
       val isRam       = SumIsBelow(base, offset, log2Up(ramBytes))
@@ -561,17 +558,18 @@ class DualIssueCpu(
 
     // ---- Branch unit ----
     val branch = new Area {
-      private def ofBranch[T <: Data](value: Lane => T): T = branchInLane0 ? value(older) | value(younger)
+      private def ofBranch[T <: Data](value: Lane => T): T = pick(execute.branchInLane0, value)
       val pc          = ofBranch(_.in.pc)
       val jalrBase    = ofBranch(_.rs2)
       val instruction = ofBranch(_.in.instruction)
       val control     = ofBranch(_.control)
-      val taken       = ofBranch(_.taken)
+      val condition   = ofBranch(_.condition)
       val compressed  = ofBranch(_.in.compressed)
       val broken      = ofBranch(_.in.broken)
       val guessed     = ofBranch(_.in.guessedTaken)
 
       val isJump   = control.isJal || control.isJalr
+      val taken    = isJump || (control.isBranch && condition)
       val rd       = instruction(11 downto 7).asUInt
       val rs1Index = instruction(19 downto 15).asUInt
       val base     = control.isJalr ? jalrBase | pc.asBits
@@ -580,8 +578,11 @@ class DualIssueCpu(
 
       // Fetch went to the right place if it was right that this jumps, and where to. (An odd sum counts as wrong. That
       // costs a little time in a program that asks for it, which no compiler does.)
-      val sameTarget = SumEquals(base, control.immediate, execute.guessedTarget.asBits)
-      val wrong      = (taken =/= guessed) || (taken && !sameTarget) || broken
+      val sameTarget   = SumEquals(base, control.immediate, execute.guessedTarget.asBits)
+      val wrongIfTaken = !guessed || !sameTarget || broken
+      val wrongIfNot   = guessed || broken
+      // The condition is the last to be known, so everything else is worked out for both cases.
+      val wrong        = condition ? ((isJump || control.isBranch) ? wrongIfTaken | wrongIfNot) | (isJump ? wrongIfTaken | wrongIfNot)
 
       // A broken instruction must be fetched again, so what follows it is itself.
       val length     = broken ? U(0, 3 bits) | (compressed ? U(2, 3 bits) | U(4, 3 bits))
@@ -635,23 +636,23 @@ class DualIssueCpu(
       }
       when(younger.in.isDivide) { memory1.lanes(1).result := divider.io.rsp.payload }
 
-      memory1.memoryInLane1 := memoryLane.asBool
-      memory1.usesDevice    := pick(memoryLane, _.in.isMemory) && !access.isRam
-      memory1.deviceWaits   := younger.valid && !divideWait && !redirected && pick(memoryLane, _.in.isMemory) && !access.isRam
-      memory1.memoryFunct3  := pick(memoryLane, _.in.funct3)
-      memory1.storeData     := pick(memoryLane, _.rs2)
-      if (floatingPoint) when(pick(memoryLane, _.control.isFloat)) { memory1.storeData := execute.float.b }
+      memory1.memoryInLane1 := !execute.memoryInLane0
+      memory1.usesDevice    := pick(execute.memoryInLane0, _.in.isMemory) && !access.isRam
+      memory1.deviceWaits   := younger.valid && !divideWait && !redirected && pick(execute.memoryInLane0, _.in.isMemory) && !access.isRam
+      memory1.memoryFunct3  := pick(execute.memoryInLane0, _.in.funct3)
+      memory1.storeData     := pick(execute.memoryInLane0, _.rs2)
+      if (floatingPoint) when(pick(execute.memoryInLane0, _.control.isFloat)) { memory1.storeData := execute.float.b }
 
-      val multiplyFunct3 = pick(multiplyLane, _.in.funct3)
-      val factorA        = pick(multiplyLane, _.a)
-      val factorB        = pick(multiplyLane, _.rs2)
+      val multiplyFunct3 = pick(execute.multiplyInLane0, _.in.funct3)
+      val factorA        = pick(execute.multiplyInLane0, _.a)
+      val factorB        = pick(execute.multiplyInLane0, _.rs2)
       memory1.factorA     := ((factorA.msb && (multiplyFunct3 === 1 || multiplyFunct3 === 2)) ## factorA).asSInt
       memory1.factorB     := ((factorB.msb && multiplyFunct3 === 1) ## factorB).asSInt
       memory1.multiplyLow := multiplyFunct3 === 0
-      memory1.bitOp       := pick(multiplyLane, _.control.bitOp)
-      memory1.bitOpIsLess := pick(multiplyLane, _.alu.io.result(0))
+      memory1.bitOp       := pick(execute.multiplyInLane0, _.control.bitOp)
+      memory1.bitOpIsLess := pick(execute.multiplyInLane0, _.alu.io.result(0))
 
-      memory1.branchInLane0  := branchInLane0
+      memory1.branchInLane0  := execute.branchInLane0
       memory1.isBranchOrJump := branch.control.isBranch || branch.isJump
       memory1.isConditional  := branch.control.isBranch
       memory1.isCall         := branch.isJump && Link.isLink(branch.rd)
@@ -866,6 +867,10 @@ class DualIssueCpu(
       execute.lanes(1)      := pairing.allowed ? second.issued | first.issued
       execute.divides       := ready && first.issued.isDivide && !first.illegal // never one of a pair
       execute.afterDataWait := first.valid && !ready
+
+      execute.memoryInLane0   := pairing.allowed && first.facts.isMemory
+      execute.multiplyInLane0 := pairing.allowed && first.facts.usesFactors
+      execute.branchInLane0   := pairing.allowed && first.facts.isBranchOrJump
     }
     when(memory1Logic.redirect.valid) {
       execute.divides := False
