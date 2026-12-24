@@ -118,3 +118,5 @@
   only for this would cost more than it brings.
 - 2026-12-25: The Rust features `f` and `relax` are unstable on that target. The compiler's version is fixed, so an update cannot break the build unnoticed.
 - 2026-12-25: The lamp blinks every 5 ms, too fast for an eye, so that a short simulation sees many beats. For a board, change `HEARTBEAT`.
+- 2026-12-25: CoreMark is compiled with `-O3`, which is also what Espressif uses for the ESP32-C3. Its source is fetched at a fixed commit and not kept
+  in this repository. It runs in 64 KB of simulated RAM, as its 16 to 29 KB do not fit into the usual 16 KB together with its data.

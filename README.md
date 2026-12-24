@@ -39,6 +39,8 @@ compressed instructions (C), bit manipulation (Zba, Zbb) and single-precision fl
     sbt "testOnly riscv.ConformanceTest"       # then runs them: see docs/CONFORMANCE.md
     scripts/rust.sh                            # builds a program in Rust with Embassy; needs Docker
     sbt "testOnly riscv.RustAppTest"           # then runs it on the chip: see docs/RUST.md
+    scripts/coremark.sh                        # builds the benchmark CoreMark; needs Docker
+    sbt "testOnly riscv.CoreMarkTest"          # then runs it on all cores: see docs/COREMARK.md
 
 Each simulation saves a waveform (`.fst`) under `simWorkspace/`; view it with GTKWave or Surfer.
 The folder grows to a few hundred MB and is safe to delete. JDK 25 prints "restricted method"
