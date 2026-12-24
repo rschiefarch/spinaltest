@@ -4,7 +4,7 @@ import riscv.soc.MemoryMap
 import Reg._
 
 /** A program that stores 0 to the GPIO when it starts working, and its answer when done. */
-case class Benchmark(name: String, program: Seq[BigInt], answer: Long)
+case class Benchmark(name: String, program: Seq[BigInt], compressed: Seq[BigInt], answer: Long)
 
 /** Small workloads, each stressing something different. The answers are worked out again in Scala. */
 object Benchmarks {
@@ -15,18 +15,21 @@ object Benchmarks {
   private def benchmark(name: String, answer: Long)(prepare: Assembler => Unit)(work: Assembler => Unit)(
       subroutines: Assembler => Unit
   ): Benchmark = {
-    val asm = new Assembler
-    import asm._
-    li(sp, STACK_TOP)
-    prepare(asm)
-    li(s11, MemoryMap.GPIO)
-    sw(zero, 0, s11)
-    work(asm)
-    sw(a0, 0, s11)
-    label("halt")
-    j("halt")
-    subroutines(asm)
-    Benchmark(name, assemble(), answer & 0xffffffffL)
+    def program(compress: Boolean): Seq[BigInt] = {
+      val asm = new Assembler(_ => compress)
+      import asm._
+      li(sp, STACK_TOP)
+      prepare(asm)
+      li(s11, MemoryMap.GPIO)
+      sw(zero, 0, s11)
+      work(asm)
+      sw(a0, 0, s11)
+      label("halt")
+      j("halt")
+      subroutines(asm)
+      assemble()
+    }
+    Benchmark(name, program(compress = false), program(compress = true), answer & 0xffffffffL)
   }
 
   // Pseudo-random test data, made the same way in software and in Scala.
@@ -424,4 +427,179 @@ object Benchmarks {
   }
 
   val branchy: Seq[Benchmark] = Seq(quicksort, collatz, interpreter)
+
+  // ---- Floating point, only for a core that has it ----
+
+  /** Random numbers from -32768 to 32767, as `fillWithRandom` and then `convertToFloat` leave them in memory. */
+  private def randomFloats(count: Int): Seq[Float] = randomData(count).map(x => (x >> 16).toFloat)
+
+  private def convertToFloat(asm: Assembler, count: Int): Unit = {
+    import asm._
+    li(t0, 0x2000) // mstatus.FS: switch floating point on
+    csrrs(zero, 0x300, t0)
+    li(t0, DATA)
+    li(t1, DATA + 4 * count)
+    label("convert")
+    lw(t2, 0, t0)
+    srai(t2, t2, 16)
+    fcvtSW(0, t2)
+    fsw(0, 0, t0)
+    addi(t0, t0, 4)
+    bne(t0, t1, "convert")
+  }
+
+  /** a0 = a hash of the bits of `count` numbers from the address in t0. */
+  private def hashFloats(asm: Assembler, count: Int): Unit = {
+    import asm._
+    li(a0, 0)
+    li(t3, 31)
+    li(t1, count)
+    label("hash")
+    lw(t2, 0, t0)
+    mul(a0, a0, t3)
+    add(a0, a0, t2)
+    addi(t0, t0, 4)
+    addi(t1, t1, -1)
+    bnez(t1, "hash")
+  }
+  private def hashOf(numbers: Seq[Float]): Int =
+    numbers.foldLeft(0)((hash, x) => hash * 31 + java.lang.Float.floatToRawIntBits(x))
+
+  /** Adds multiples of rows, four elements at a time, as a compiler would arrange it. */
+  val floatMatrix: Benchmark = {
+    val n      = 12
+    val result = DATA + 4 * 2 * n * n
+    val (a, b) = randomFloats(2 * n * n).splitAt(n * n)
+    val answer = for (i <- 0 until n; j <- 0 until n) yield
+      (0 until n).foldLeft(0f)((sum, k) => Math.fma(a(i * n + k), b(k * n + j), sum))
+    benchmark("float: 12x12 matrix multiply", hashOf(answer)) { asm =>
+      fillWithRandom(asm, 2 * n * n)
+      convertToFloat(asm, 2 * n * n)
+    } { asm =>
+      import asm._
+      li(s0, DATA)             // walks through A
+      li(s1, DATA + 4 * n * n) // B, and the end of A
+      li(s2, result)           // the current row of the result
+      label("row")
+      mv(t0, s1)          // walks through B, once per row of the result
+      addi(s3, s0, 4 * n) // the end of this row of A
+      label("factor")
+      flw(0, 0, s0)
+      mv(t1, s2)
+      addi(t2, s2, 4 * n)
+      label("four")
+      for (i <- 0 until 4) {
+        flw(1 + i, 4 * i, t0)
+        flw(5 + i, 4 * i, t1)
+      }
+      for (i <- 0 until 4) fmadd(5 + i, 0, 1 + i, 5 + i)
+      addi(t0, t0, 16)
+      addi(t1, t1, 16)
+      for (i <- 0 until 4) fsw(5 + i, 4 * i - 16, t1)
+      bne(t1, t2, "four")
+      addi(s0, s0, 4)
+      bne(s0, s3, "factor")
+      mv(s2, t2)
+      bne(s0, s1, "row")
+      li(t0, result)
+      hashFloats(asm, n * n)
+    }(_ => ())
+  }
+
+  /** One long chain of calculations in which each needs the one before. */
+  val mandelbrot: Benchmark = {
+    val (width, height, rounds) = (24, 12, 40)
+    def count(cr: Float, ci: Float): Int = {
+      var (x, y, i) = (0f, 0f, 0)
+      while (i < rounds && x * x + y * y < 4f) {
+        val next = x * x - y * y + cr
+        y = (x + x) * y + ci
+        x = next
+        i += 1
+      }
+      i
+    }
+    val answer = (for (py <- 0 until height; px <- 0 until width) yield count(px * 0.125f - 2f, py * 0.125f)).sum
+    benchmark("float: Mandelbrot set", answer) { asm =>
+      import asm._
+      convertToFloat(asm, 1)
+      def constant(f: Int, value: Float): Unit = {
+        li(t0, java.lang.Float.floatToRawIntBits(value) & 0xffffffffL)
+        fmvWX(f, t0)
+      }
+      constant(10, 0.125f)
+      constant(11, 2f)
+      constant(12, 4f)
+    } { asm =>
+      import asm._
+      li(a0, 0)
+      li(s0, 0) // py
+      label("line")
+      fcvtSW(1, s0)
+      fmul(1, 1, 10) // ci
+      li(s1, 0)      // px
+      label("point")
+      fcvtSW(0, s1)
+      fmul(0, 0, 10)
+      fsub(0, 0, 11) // cr
+      fmvWX(2, zero) // x
+      fmvWX(3, zero) // y
+      li(t0, rounds)
+      label("step")
+      fmul(4, 2, 2)
+      fmul(5, 3, 3)
+      fadd(8, 2, 2)
+      fadd(6, 4, 5)
+      fsub(7, 4, 5)
+      fmul(3, 8, 3)
+      fltS(t1, 6, 12)
+      beqz(t1, "outside")
+      fadd(2, 7, 0)
+      fadd(3, 3, 1)
+      addi(a0, a0, 1)
+      addi(t0, t0, -1)
+      bnez(t0, "step")
+      label("outside")
+      addi(s1, s1, 1)
+      li(t0, width)
+      bne(s1, t0, "point")
+      addi(s0, s0, 1)
+      li(t0, height)
+      bne(s0, t0, "line")
+    }(_ => ())
+  }
+
+  /** Square roots and divisions. */
+  val normalize: Benchmark = {
+    val count  = 48
+    val answer = randomFloats(3 * count).grouped(3).flatMap { case Seq(x, y, z) =>
+      val scale = 1f / Math.sqrt(Math.fma(z, z, Math.fma(y, y, x * x)).toDouble).toFloat
+      Seq(x * scale, y * scale, z * scale)
+    }.toSeq
+    benchmark("float: normalize 48 vectors", hashOf(answer)) { asm =>
+      fillWithRandom(asm, 3 * count)
+      convertToFloat(asm, 3 * count)
+      asm.li(Reg.t0, 1)
+      asm.fcvtSW(10, Reg.t0)
+    } { asm =>
+      import asm._
+      li(t0, DATA)
+      li(t1, DATA + 12 * count)
+      label("vector")
+      for (i <- 0 until 3) flw(i, 4 * i, t0)
+      fmul(3, 0, 0)
+      fmadd(3, 1, 1, 3)
+      fmadd(3, 2, 2, 3)
+      fsqrt(3, 3)
+      fdiv(3, 10, 3)
+      for (i <- 0 until 3) fmul(i, i, 3)
+      for (i <- 0 until 3) fsw(i, 4 * i, t0)
+      addi(t0, t0, 12)
+      bne(t0, t1, "vector")
+      li(t0, DATA)
+      hashFloats(asm, 3 * count)
+    }(_ => ())
+  }
+
+  val floating: Seq[Benchmark] = Seq(floatMatrix, mandelbrot, normalize)
 }

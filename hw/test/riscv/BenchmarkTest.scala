@@ -5,9 +5,9 @@ import riscv.software._
 
 /** Measures instructions per cycle (IPC) for every version of the processor. */
 class BenchmarkTest extends AnyFunSuite {
-  private def measure(core: SocBench, benchmark: Benchmark): CycleCount = {
+  private def measure(core: SocBench, benchmark: Benchmark, compressed: Boolean = false): CycleCount = {
     var result: CycleCount = null
-    core.run(s"benchmark ${benchmark.name}".replaceAll("\\W+", "_"), benchmark.program, maxCycles = 200000) { soc =>
+    core.run(s"benchmark ${benchmark.name}".replaceAll("\\W+", "_"), if (compressed) benchmark.compressed else benchmark.program, maxCycles = 200000) { soc =>
       var stores = Vector[Long]()
       soc.onGpioWrite(value => stores :+= value)
       soc.waitUntil(stores.size == 1)
@@ -30,6 +30,24 @@ class BenchmarkTest extends AnyFunSuite {
         f"${c.dataWait}%6d ${c.mulDivWait}%7d ${c.busWait}%4d | ${c.branches}%8d $wrong%5.1f%%")
       (benchmark, core) -> c
     }).toMap
+
+    for (benchmark <- Benchmarks.floating; core <- cores if core.config.pipeline.extensions.floatingPoint) {
+      val c = measure(core, benchmark)
+      println(f"${benchmark.name}%-30s ${core.name}%-22s ${c.cycles}%7d ${c.perCycle}%5.2f | ${c.flushed}%7d ${c.dataWait}%6d")
+    }
+
+    // Compressed instructions must not cost much time. (They did, when the branch table was told the wrong halfword.)
+    for (core <- cores if core.config.pipeline.extensions.compressed) {
+      val slowdowns = for (benchmark <- Benchmarks.all ++ Benchmarks.parallel ++ Benchmarks.branchy) yield {
+        val c = measure(core, benchmark, compressed = true)
+        println(f"${benchmark.name}%-30s ${core.name + ", compressed"}%-22s ${c.cycles}%7d ${c.perCycle}%5.2f | ${c.flushed}%7d ${c.dataWait}%6d | " +
+          f"${4 * benchmark.compressed.size} bytes instead of ${4 * benchmark.program.size}")
+        c.cycles.toDouble / results((benchmark, core)).cycles
+      }
+      val slowdown = math.pow(slowdowns.product, 1.0 / slowdowns.size)
+      println(f"${core.name}: compressed programs take $slowdown%.3f times as long")
+      assert(slowdown < 1.05)
+    }
 
     /** Geometric mean over the benchmarks, of cycles compared with the simplest core. */
     def speedup(core: SocBench, benchmarks: Seq[Benchmark] = Benchmarks.all): Double = {

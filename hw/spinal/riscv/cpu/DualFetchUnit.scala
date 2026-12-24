@@ -13,9 +13,6 @@ case class AlignedInstruction() extends Bundle {
   // Fetch went on somewhere else in the middle of this instruction, because the branch table was mistaken.
   // It is not really here, and must be fetched again.
   val broken       = Bool()
-
-  /** Branches are known by their last halfword, because until that is there, Fetch must go on. */
-  def lastHalfword: UInt = pc | ((!compressed && !broken) ? U(2, 32 bits) | U(0, 32 bits))
 }
 
 /** Sixteen bits of the program, waiting in the queue. */

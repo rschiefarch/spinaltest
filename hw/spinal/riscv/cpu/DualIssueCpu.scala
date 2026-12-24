@@ -586,7 +586,7 @@ class DualIssueCpu(
       // A broken instruction must be fetched again, so what follows it is itself.
       val length     = broken ? U(0, 3 bits) | (compressed ? U(2, 3 bits) | U(4, 3 bits))
       val following  = pc + length
-      val lastHalfword = pc | ((compressed || broken) ? U(0, 32 bits) | U(2, 32 bits))
+      val lastHalfword = pc + ((compressed || broken) ? U(0) | U(2))
     }
 
     // ---- Lane 1: exceptions other than misaligned loads and stores ----
