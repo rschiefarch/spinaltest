@@ -200,7 +200,7 @@ class DualIssueCpu(
       val isBitOp          = Reg(Bool())
       val float            = floatingPoint generate Reg(FloatLane())
       val misalignedAccess = Reg(Bool())
-      val illegal          = Reg(Bool())
+      val traps            = Reg(Bool()) // because of that or something else
       val result           = Reg(Bits(32 bits)) // or the address of a load or store
       def rd: UInt         = instruction(11 downto 7).asUInt
     }
@@ -234,8 +234,7 @@ class DualIssueCpu(
     // Only lane 1 can do these.
     val isCsr, csrIsWrite = Reg(Bool())
     val isMret            = Reg(Bool())
-    val exception         = Reg(Bool()) // other than a misaligned load or store
-    val exceptionCode     = Reg(UInt(4 bits))
+    val exceptionCode     = Reg(UInt(4 bits)) // of an exception other than a misaligned load or store
     val exceptionValue    = Reg(Bits(32 bits))
     val illegalValue      = Reg(Bits(32 bits)) // for an illegal instruction in lane 0
 
@@ -345,8 +344,8 @@ class DualIssueCpu(
 
     // ---- Traps: before the whole group, or only before lane 1 ----
     // (There are no misaligned jumps: an instruction may start at any even address.)
-    val trapInLane0     = memory1.valid(0) && (older.misalignedAccess || older.illegal)
-    val trapInLane1     = memory1.exception || younger.misalignedAccess
+    val trapInLane0     = memory1.valid(0) && older.traps
+    val trapInLane1     = younger.traps
     val trapBeforeGroup = memory1.interrupted || trapInLane0
     val trap            = trapBeforeGroup || (trapInLane1 && !cancelLane1)
 
@@ -425,7 +424,7 @@ class DualIssueCpu(
         csr.io.trap.value := lane.result
       }
     }
-    when(older.illegal && memory1.valid(0)) {
+    when(trapInLane0 && !older.misalignedAccess) {
       csr.io.trap.code  := Cause.ILLEGAL
       csr.io.trap.value := memory1.illegalValue
     }
@@ -534,6 +533,7 @@ class DualIssueCpu(
         B"01"   -> offset(0),
         default -> (offset =/= 0)
       )
+      val misalignedAccess = in.isMemory && misaligned && !in.illegal
 
       val isJump    = control.isJal || control.isJalr
       // Compare in both lanes and choose afterwards: that is faster than the other way round.
@@ -596,6 +596,7 @@ class DualIssueCpu(
     val csrExists      = Csr.exists(csrAddress) || (if (floatingPoint) Csr.isFloat(csrAddress) && !memory1Logic.csr.io.float.isOff else False)
     val illegalCsr     = control.isCsr && (!csrExists || (csrIsWrite && Csr.isReadOnly(csrAddress)))
     val illegal        = younger.in.illegal || illegalCsr
+    val exception      = illegal || control.isEcall || control.isEbreak
     val exceptionCode  = U(Cause.ILLEGAL, 4 bits)
     // A compressed instruction is not what it was any more, unless it had no meaning. Then the specification allows 0.
     def asFetched(issued: Issued): Bits = (issued.compressed && issued.instruction(1 downto 0) === 3) ? B(0, 32 bits) | issued.instruction
@@ -630,8 +631,8 @@ class DualIssueCpu(
         to.isStore          := from.control.isStore
         to.isMultiply       := from.in.isMultiply
         to.isBitOp          := from.control.isBitOp
-        to.illegal          := from.in.illegal
-        to.misalignedAccess := from.in.isMemory && from.misaligned && !from.in.illegal
+        to.misalignedAccess := from.misalignedAccess
+        to.traps            := from.misalignedAccess || (if (l == 0) from.in.illegal else exception)
         to.result           := from.alu.io.result
       }
       when(younger.in.isDivide) { memory1.lanes(1).result := divider.io.rsp.payload }
@@ -668,7 +669,6 @@ class DualIssueCpu(
       memory1.isCsr          := control.isCsr
       memory1.csrIsWrite     := csrIsWrite
       memory1.isMret         := control.isMret
-      memory1.exception      := illegal || control.isEcall || control.isEbreak
       memory1.exceptionCode  := exceptionCode
       memory1.exceptionValue := exceptionValue
       memory1.illegalValue   := asFetched(older.in)
@@ -853,8 +853,8 @@ class DualIssueCpu(
         !sameUnit && !dependent && !strayGuess
     }
 
-    // At most one of a pair has a guess to look up.
-    val guess = (first.head.guessedTaken || !pairing.allowed) ? first.head.guess | second.head.guess
+    // At most one of a pair has a guess to look up. If the first has none and goes alone, this does not matter.
+    val guess = first.head.guessedTaken ? first.head.guess | second.head.guess
 
     val ready = first.valid && !first.dataWait
     val go    = ready && !executeLogic.stall
