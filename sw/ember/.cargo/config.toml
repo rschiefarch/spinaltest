@@ -1,0 +1,4 @@
+[target.riscv32imc-unknown-none-elf]
+# What this processor has beyond the plain target. Functions still pass floats in integer registers, as Rust's own
+# library for this target does. `relax` lets the linker choose shorter calls.
+rustflags = ["-C", "target-feature=+f,+zba,+zbb,+relax"]

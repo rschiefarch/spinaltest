@@ -1,0 +1,32 @@
+# Conway's Game of Life: a glider
+fn life(rows, w) {
+  let next = []; let h = len(rows)
+  for y in 0..h {
+    let row = 0
+    for x in 0..w {
+      let n = 0
+      for dy in -1..2 { for dx in -1..2 { n += rows[(y + dy + h) % h] >>> (x + dx + w) % w & 1 } }
+      let alive = rows[y] >>> x & 1
+      if n == 3 or alive == 1 and n == 4 { row |= 1 << x }
+    }
+    push(next, row)
+  }
+  return next
+}
+let world = [2, 4, 7, 0, 0, 0]
+for i in 0..4 { world = life(world, 6) }
+for row in world { for x in 0..6 { write(".#"[row >>> x & 1]) }; print() }
+# Mistakes must be noticed and do no harm
+1 / 0
+fn bad() {
+  let l = [1, 2]
+  return l[5]
+}
+bad()
+nope + 1
+"a" - 1
+let 5 = 3
+fn forever(n) { return forever(n + 1) }
+forever(0)
+let chain = nil; for i in 0..1000 { chain = [chain] }; chain = nil
+0x7fffffff + 1; -7 / 2; -7 % 2; -16 >>> 28; 1 << 31

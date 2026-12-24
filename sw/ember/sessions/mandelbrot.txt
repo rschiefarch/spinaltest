@@ -1,0 +1,12 @@
+# Floating point: Mandelbrot's set
+fn mandelbrot(cr, ci) {
+  let zr = 0.0; let zi = 0.0
+  for i in 0..16 {
+    let r2 = zr * zr; let i2 = zi * zi
+    if r2 + i2 > 4.0 { return i }
+    zi = 2.0 * zr * zi + ci
+    zr = r2 - i2 + cr
+  }
+  return 16
+}
+for y in -5..6 { for x in -20..8 { write(" .:-=+*%@"[mandelbrot(x / 10.0, y / 4.5) / 2]) }; print() }

@@ -1,0 +1,14 @@
+[workspace]
+members = ["lang", "firmware", "host"]
+default-members = ["lang", "host"] # the firmware only builds for the chip
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+# Never optimise across the whole program. Rust's own library for this target is compiled without floating-point
+# instructions, and our code with them. Across the usual borders between crates, both pass a float in an integer register.
+# But a function that is optimised together with its callers may use a faster way, and those two then disagree about it:
+# the chip printed every float as 0.0.
+lto = false
+codegen-units = 1
+panic = "abort"
