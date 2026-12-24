@@ -43,9 +43,17 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
 
   private def u(v: Int): Long = v & 0xffffffffL
   private def inRam(a: Int)   = a >= 0 && a < ramBytes
-  private def read(address: Int, bytes: Int): Int = if (address >>> 12 == 0x10010) 0 else { // GPIO: the input pins are low
-    require(inRam(address), f"model: load outside RAM at $address%08x (pc $pc%08x)")
-    (0 until bytes).map(i => (ram(address + i) & 0xff) << (8 * i)).reduce(_ | _)
+  private val gpio            = new Array[Byte](8) // the output, and the input pins, which are low
+  private def isGpio(a: Int) = a >>> 12 == 0x10010
+  private def read(address: Int, bytes: Int): Int = {
+    require(inRam(address) || isGpio(address), f"model: load outside RAM at $address%08x (pc $pc%08x)")
+    (0 until bytes).map(i => (if (isGpio(address)) gpio(address + i & 7) else ram(address + i)) & 0xff).zipWithIndex
+      .map { case (byte, i) => byte << (8 * i) }.reduce(_ | _)
+  }
+  private def write(address: Int, bytes: Int, value: Int): Unit = for (i <- 0 until bytes) {
+    val byte = (value >> (8 * i)).toByte
+    if (inRam(address)) ram(address + i) = byte
+    if (isGpio(address) && (address & 4) == 0) gpio(address + i & 3) = byte
   }
 
   private def enter(interrupt: Boolean, code: Int, epc: Int, value: Int): Unit = {
@@ -175,7 +183,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
         else {
           val value = f(i >>> 20 & 31)
           accesses += Access(u(address), write = true, 15, u(value))
-          if (inRam(address)) for (lane <- 0 until 4) ram(address + lane) = (value >> (8 * lane)).toByte
+          write(address, 4, value)
           floatStatus = 3
           Some(None)
         }
@@ -240,7 +248,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
           val offset   = address & 3
           val sizeMask = if (bytes == 4) 0xffffffffL else (1L << (8 * bytes)) - 1
           accesses += Access(u(address), write = true, ((1 << bytes) - 1) << offset, ((u(bv) & sizeMask) << (8 * offset)) & 0xffffffffL)
-          if (inRam(address)) for (lane <- 0 until bytes) ram(address + lane) = (bv >> (8 * lane)).toByte
+          write(address, bytes, bv)
           Some(None)
         }
       case 0x13 =>

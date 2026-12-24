@@ -105,7 +105,9 @@ class Gpio extends Component {
   io.pins.output   := output
   io.bus.cmd.ready := True
   io.bus.readData  := RegNext(register ? input | output)
-  when(io.bus.cmd.fire && io.bus.cmd.write && !register) { output := io.bus.cmd.data }
+  for (byte <- 0 until 4) when(io.bus.cmd.fire && io.bus.cmd.write && !register && io.bus.cmd.mask(byte)) {
+    output.subdivideIn(8 bits)(byte) := io.bus.cmd.data.subdivideIn(8 bits)(byte)
+  }
 }
 
 /** The standard RISC-V machine timer. The interrupt is high while mtime >= mtimecmp.
