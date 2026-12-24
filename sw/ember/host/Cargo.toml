@@ -1,0 +1,8 @@
+[package]
+name = "ember-host"
+version = "1.0.0"
+edition = "2021"
+description = "Ember on a PC: the reference for what the chip must print"
+
+[dependencies]
+ember = { path = "../lang" }

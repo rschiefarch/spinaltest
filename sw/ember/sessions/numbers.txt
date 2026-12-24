@@ -1,0 +1,35 @@
+# Two planets and a sun. The energy must stay about the same.
+let bodies = [
+  {"m": 1000.0, "x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0},
+  {"m": 1.0, "x": 100.0, "y": 0.0, "vx": 0.0, "vy": 3.1622777},
+  {"m": 2.0, "x": 0.0, "y": -200.0, "vx": 2.236068, "vy": 0.0}
+]
+fn energy() {
+  let e = 0.0
+  for i in 0..len(bodies) {
+    let a = bodies[i]
+    e += 0.5 * a["m"] * (a["vx"] * a["vx"] + a["vy"] * a["vy"])
+    for j in i + 1..len(bodies) {
+      let b = bodies[j]; let dx = a["x"] - b["x"]; let dy = a["y"] - b["y"]
+      e -= a["m"] * b["m"] / sqrt(dx * dx + dy * dy)
+    }
+  }
+  return e
+}
+fn move(dt) {
+  for a in bodies { for b in bodies { if a["m"] != b["m"] {
+    let dx = b["x"] - a["x"]; let dy = b["y"] - a["y"]; let d2 = dx * dx + dy * dy
+    let f = b["m"] / (d2 * sqrt(d2)) * dt
+    a["vx"] += dx * f; a["vy"] += dy * f
+  } } }
+  for a in bodies { a["x"] += a["vx"] * dt; a["y"] += a["vy"] * dt }
+}
+energy()
+for step in 0..20 { move(0.5) }
+energy()
+bodies[1]
+# The last bit of every result counts
+let x = 0.1; let mix = 0
+for i in 0..100 { x = 3.7 * x * (1.0 - x); mix = mix * 31 + bits(x) ^ bits(sqrt(x)) + bits(sin(x * 50.0)) + bits(cos(x) / 3) }
+hex(mix)
+[1 / 3.0, sqrt(2), 1e30 * 1e10, sqrt(-1), 1e-40, -0.0, 16777216.0 + 1, 1e-45 / 2]

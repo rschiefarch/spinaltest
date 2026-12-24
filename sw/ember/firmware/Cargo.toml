@@ -1,0 +1,16 @@
+[package]
+name = "ember-firmware"
+version = "1.0.0"
+edition = "2021"
+description = "Ember for the spinaltest chip, on Embassy"
+
+[dependencies]
+ember = { path = "../lang" }
+# The processor has no atomic instructions. For such a target, Embassy switches interrupts off for a moment instead.
+critical-section = { version = "1.2.0", features = ["restore-state-bool"] }
+embassy-executor = { version = "0.10.0", features = ["platform-riscv32", "executor-thread"] }
+embassy-futures = "0.1.2"
+embassy-sync = "0.9.0"
+embassy-time = { version = "0.5.2", features = ["tick-hz-12_000_000"] }
+embassy-time-driver = "0.2.3"
+embassy-time-queue-utils = "0.3.2"

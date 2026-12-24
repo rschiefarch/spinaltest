@@ -1,0 +1,62 @@
+# What the test types. The PC and the chip must answer the same.
+1 + 2 * 3
+fn fib(n) { if n < 2 { return n }; return fib(n - 1) + fib(n - 2) }
+fib(13)
+# Primes below 300, with a sieve
+fn primes(n) {
+  let composite = []
+  for i in 0..n { push(composite, false) }
+  let found = []
+  for i in 2..n {
+    if not composite[i] {
+      push(found, i)
+      let k = i * i
+      while k < n { composite[k] = true; k += i }
+    }
+  }
+  return found
+}
+let p = primes(300)
+len(p)
+slice(p, 52, 62)
+# In how many ways can seven queens stand on a chessboard?
+fn queens(all, columns, left, right) {
+  if columns == all { return 1 }
+  let count = 0
+  let free = all & ~(columns | left | right)
+  while free != 0 {
+    let place = free & -free
+    free ^= place
+    count += queens(all, columns | place, (left | place) << 1, (right | place) >> 1)
+  }
+  return count
+}
+queens(127, 0, 0, 0)
+# Functions that make functions
+fn compose(f, g) { return fn(x) { return f(g(x)) } }
+fn map(list, f) { let out = []; for x in list { push(out, f(x)) }; return out }
+map([1, 2, 3, 4], compose(fn(x) { return x * x }, fn(x) { return x + 0.5 }))
+# Counting words
+let text = "the quick brown fox jumps over the lazy dog and the quick cat sleeps over there"
+let count = {}
+for word in split(text, " ") { if not has(count, word) { count[word] = 0 }; count[word] += 1 }
+count
+# Sorting: the built-in way and written in Ember
+fn quicksort(list) {
+  if len(list) < 2 { return list }
+  let pivot = list[0]; let small = []; let large = []
+  for x in slice(list, 1, len(list)) { if x < pivot { push(small, x) } else { push(large, x) } }
+  return quicksort(small) + [pivot] + quicksort(large)
+}
+let numbers = []
+for i in 0..40 { push(numbers, random(1000)) }
+let mine = quicksort(numbers)
+sort(numbers)
+mine == numbers
+mine
+# Texts and hashes
+sha256("abc")
+sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+hex(crc32("123456789"))
+let words = split("one,two,three", ","); sort(words); upper(join(words, " < "))
+"\"quoted\"\tand\\" + str([1.5, "a\nb", nil, true, {1: 2}])

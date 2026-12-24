@@ -112,3 +112,9 @@
   waiting instructions in the latter check for a wakeup in the cycle in which they enter, although Dispatch has already done so.
   That costs a few comparators. It stays, so that each queue is right on its own.
 - 2026-12-25: A store of a byte or halfword to the GPIO output changes only that part. Until now it overwrote all of it.
+- 2026-12-25: The Rust program (`docs/RUST.md`) runs in 256 KB of simulated RAM. The chip's usual 16 KB stays, so the program does not fit a board yet.
+  It is compiled for speed, not size.
+- 2026-12-25: It uses the target without atomic instructions, and Embassy switches interrupts off instead. Adding atomics to a single core
+  only for this would cost more than it brings.
+- 2026-12-25: The Rust features `f` and `relax` are unstable on that target. The compiler's version is fixed, so an update cannot break the build unnoticed.
+- 2026-12-25: The lamp blinks every 5 ms, too fast for an eye, so that a short simulation sees many beats. For a board, change `HEARTBEAT`.

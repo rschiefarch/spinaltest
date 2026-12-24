@@ -37,6 +37,8 @@ compressed instructions (C), bit manipulation (Zba, Zbb) and single-precision fl
     sbt "testOnly riscv.BenchmarkTest"         # the performance table below
     scripts/conformance.sh                     # builds the public RISC-V test suites; needs Docker
     sbt "testOnly riscv.ConformanceTest"       # then runs them: see docs/CONFORMANCE.md
+    scripts/rust.sh                            # builds a program in Rust with Embassy; needs Docker
+    sbt "testOnly riscv.RustAppTest"           # then runs it on the chip: see docs/RUST.md
 
 Each simulation saves a waveform (`.fst`) under `simWorkspace/`; view it with GTKWave or Surfer.
 The folder grows to a few hundred MB and is safe to delete. JDK 25 prints "restricted method"
@@ -171,7 +173,8 @@ Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes about half
    call; the five-stage one waits for Execute. Move the better version over.
 4. **Pair more.** Reorder the instructions in `Benchmarks.scala` so that neighbours do not depend on each
    other, and watch the dual-issue IPC in `BenchmarkTest`. Then see that the out-of-order core hardly cares.
-5. **Write a program** in `Programs.scala` and run it from a new test.
+5. **Write a program** in `Programs.scala` and run it from a new test. Or in Rust: add a function to the language in
+   `sw/ember/lang/src/natives.rs`, and use it in one of the `sw/ember/sessions`.
 
 ## Limits
 
