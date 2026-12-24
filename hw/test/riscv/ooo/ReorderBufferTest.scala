@@ -32,7 +32,8 @@ class ReorderBufferTest extends AnyFunSuite {
           Seq("finished during a branch recovery", "complete but killed, right behind the branch",
             "killed exception reported during the recovery", "flush and branch recovery together", "interrupt",
             "interrupt whose line has dropped", "interrupt instead of permission", "interrupt waits for a device load",
-            "noticed, then disabled", "device load at the head of a flush", "violation together with the store at the head",
+            "noticed, then disabled", "interrupt after MRET lets one finish",
+            "device load at the head of a flush", "violation together with the store at the head",
             "full", "empty"): _*)
     }
   }

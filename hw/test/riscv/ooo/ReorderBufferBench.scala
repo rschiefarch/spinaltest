@@ -50,8 +50,23 @@ class CsrModel {
   var instret, cycle                        = BigInt(0)
   private val MASK64                        = (BigInt(1) << 64) - 1
 
-  def interrupt(timer: Boolean, external: Boolean): Option[Int] =
+  private var returned     = false // MRET finished in the cycle before this one
+  private var oneMayFinish = false // nothing was waiting then, so the next instruction is safe from interrupts
+
+  /** What is pending and enabled. */
+  def waiting(timer: Boolean, external: Boolean): Option[Int] =
     if (!mie) None else if (external && meie) Some(11) else if (timer && mtie) Some(7) else None
+
+  def interrupt(timer: Boolean, external: Boolean): Option[Int] = if (oneMayFinish) None else waiting(timer, external)
+
+  /** The end of a cycle, as far as the choice between an interrupt and the next instruction goes. Call it before the
+    * state changes because of a trap or MRET.
+    */
+  def decideNext(waiting: Boolean, progress: Boolean, mret: Boolean): Unit = {
+    if (returned) oneMayFinish = !waiting
+    else if (progress) oneMayFinish = false
+    returned = mret
+  }
 
   def read(address: Int, timer: Boolean, external: Boolean): Long = address match {
     case Csr.MSTATUS                  => (if (mie) 8 else 0) | (if (mpie) 0x80 else 0) | 0x1800
@@ -371,6 +386,8 @@ class ReorderBufferBench(robEntries: Int) {
         if (finished.nonEmpty) false
         else go || acts.exists(l => deviceLoad.contains(l) && !l.violated)
       noticed = csrs.interrupt(timer, external)
+      csrs.decideNext(csrs.waiting(timer, external).nonEmpty, progress = finished.nonEmpty || outcome.interrupted || outcome.trapped,
+        mret = finished.exists(_.instr.isMret))
 
       // ---- CSRs ----
       val csrWrite = finished.find(_.instr.csrIsWrite).map(l =>
@@ -427,6 +444,7 @@ class ReorderBufferBench(robEntries: Int) {
       noteIf(outcome.interrupted && deviceLoad.contains(live.head), "interrupt instead of permission")
       noteIf(go && noticed.nonEmpty, "interrupt waits for a device load")
       noteIf(flush.nonEmpty && noticed.nonEmpty && csrs.interrupt(timer, external).isEmpty, "noticed, then disabled")
+      noteIf(csrs.waiting(timer, external).nonEmpty && csrs.interrupt(timer, external).isEmpty, "interrupt after MRET lets one finish")
       noteIf(flush.nonEmpty && live.nonEmpty && deviceLoad.contains(live.head), "device load at the head of a flush")
       noteIf(violation.exists(v => complete.exists(s => s.instr.isStore && s.age == v.age - 1) && live.headOption.exists(_.age == v.age - 1)),
         "violation together with the store at the head")
