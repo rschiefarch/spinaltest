@@ -5,10 +5,13 @@ five-stage one, a faster seven-stage one, one that runs up to two instructions p
 any order), with interrupts and branch prediction, block RAM, a UART, GPIO and a timer. An assembler and test programs are included, so
 no RISC-V compiler is needed.
 
+The chip is built with the dual-issue processor, which is the fastest of the four on an FPGA. It has more than the others:
+compressed instructions (C), bit manipulation (Zba, Zbb) and single-precision floating point (F).
+
 ```
               +--------------------- Soc ----------------------+
               |  +------ Cpu ------+                           |
-              |  | 8 stages, 2 lanes                           |
+              |  | 10 stages, 2 lanes                          |
               |  +--|-----------|--+                           |
               |   iBus        dBus                             |
               |     |           |                              |
@@ -56,16 +59,20 @@ warnings during simulation; they are harmless.
 | 11 | `cpu/SevenStageCpu.scala` | Restructuring a pipeline for clock speed |
 | 12 | `cpu/DualRegisterFile.scala` | Two writes per cycle from memories that allow only one |
 | 13 | `cpu/DualIssueCpu.scala` | Superscalar: pairing instructions, two lanes, precise traps inside a pair |
-| 14 | `docs/OUT-OF-ORDER.md`, `cpu/ooo/Types.scala` | Out-of-order execution: the plan, and the rules that all blocks share |
-| 15 | `cpu/ooo/Renamer.scala` | More registers than the program knows of; going back to a checkpoint |
-| 16 | `cpu/ooo/PortQueue.scala`, `IssueQueue.scala` | Instructions that wait for their operands, and leave oldest first |
-| 17 | `cpu/ooo/ReorderBuffer.scala` | Finishing in program order, whatever order the work was done in |
-| 18 | `cpu/ooo/LoadStoreUnit.scala` | Loads that overtake stores, and are caught when that was wrong |
-| 19 | `cpu/ooo/WideFetchUnit.scala`, `cpu/BranchHistory.scala` | Guessing far ahead, and learning from the route taken |
-| 20 | `cpu/ooo/OutOfOrderCpu.scala` | All of it put together |
+| 14 | `cpu/DualFetchUnit.scala`, `Expander.scala` | Instructions of two lengths: where does each begin? |
+| 15 | `cpu/FastAlu.scala` | The same ALU again, arranged so that the slowest path through it is shorter |
+| 16 | `cpu/FloatUnit.scala` | Floating point: one circuit for a * b + c, rounded once |
+| 17 | `docs/OUT-OF-ORDER.md`, `cpu/ooo/Types.scala` | Out-of-order execution: the plan, and the rules that all blocks share |
+| 18 | `cpu/ooo/Renamer.scala` | More registers than the program knows of; going back to a checkpoint |
+| 19 | `cpu/ooo/PortQueue.scala`, `IssueQueue.scala` | Instructions that wait for their operands, and leave oldest first |
+| 20 | `cpu/ooo/ReorderBuffer.scala` | Finishing in program order, whatever order the work was done in |
+| 21 | `cpu/ooo/LoadStoreUnit.scala` | Loads that overtake stores, and are caught when that was wrong |
+| 22 | `cpu/ooo/WideFetchUnit.scala`, `cpu/BranchHistory.scala` | Guessing far ahead, and learning from the route taken |
+| 23 | `cpu/ooo/OutOfOrderCpu.scala` | All of it put together |
 
-The chip is built with the dual-issue processor. For another, set `pipeline = SevenStage` or `FiveStage` in
-`SocConfig`, or `pipeline = OutOfOrder()`. To learn from, start with the five-stage one, as in the table above.
+For another processor, set `pipeline = SevenStage` or `FiveStage` in `SocConfig`, or `pipeline = OutOfOrder()`. Without the
+extensions, the dual-issue one is smaller: `DualIssue(bitManipulation = false, floatingPoint = false)`. To learn from, start
+with the five-stage one, as in the table above.
 
 Then read the tests in `hw/test/riscv`. `LockstepTest` is the interesting one: it runs random
 programs on the CPU and on a software model, and compares every instruction. `TrapLockstepTest` does the
@@ -157,6 +164,7 @@ Measure again after a change (needs `yosys` and `nextpnr-ecp5`, takes a few minu
 
 ## Limits
 
-Machine mode only. No caches, compressed instructions, `FENCE.I`, atomics or debug port. It has been
+Machine mode only. No caches, `FENCE.I`, atomics, virtual memory, double precision or debug port. Compressed instructions, bit manipulation
+and floating point only in the dual-issue core, where a program must switch floating point on first (`mstatus.FS`). It has been
 simulated, not run on an FPGA. For a board you need a pin-constraint file and the right clock in
 `HardwareConfig`.
