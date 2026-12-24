@@ -97,6 +97,7 @@ object WildProgram {
     mret()
 
     label("start")
+    variant.clearRegisters(asm)
     li(base, DATA)
     li(uart, MemoryMap.UART)
     li(gpio, MemoryMap.GPIO)
@@ -229,7 +230,10 @@ object WildProgram {
       add(address, base, late)
     }
     def deviceItem(): Unit = random.nextInt(14) match {
-      case 0 | 1 => lw(Seq(t6, 1, 2, 3)(random.nextInt(4)), 4 * random.nextInt(2), gpio)
+      case 0     => lw(Seq(t6, 1, 2, 3)(random.nextInt(4)), 4 * random.nextInt(2), gpio)
+      case 1     => // what was written there before, or a part of it
+        storeTo(gpio, 4)
+        loadFrom(gpio, 4)
       case 2     => sw(register, 4, uart)
       case 3     => if (random.nextInt(3) == 0) sw(register, 0, uart) else sw(register, 4, uart)
       case 4     => csrrw(register, 0x340, register)
@@ -269,7 +273,7 @@ object WildProgram {
         csrrsi(zero, 0x300, 8)
       case 13    => csrrw(register, if (random.nextBoolean()) 0xb02 else 0xb82, register)
     }
-    for (_ <- 0 until items) {
+    for (_ <- 0 until (if (extensions.compressed) items * 5 / 6 else items)) { // there, each item brings more with it
       // labels of forward jumps land a few items later
       if (pendingLabels.nonEmpty && random.nextInt(2) == 0) label(pendingLabels.dequeue())
       val n = random.nextInt(mix.memory + mix.control + mix.devices + mix.arithmetic + mix.wrongPath)

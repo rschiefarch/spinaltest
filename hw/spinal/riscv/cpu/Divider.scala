@@ -4,7 +4,7 @@ import spinal.core._
 import spinal.lib._
 
 /** A faster divider than the one in [[MulDiv]], with the same ports: two bits per cycle instead of one, and
-  * leading zeros eight at a time. So a division takes 6 to 21 cycles, depending on the size of the dividend.
+  * leading zeros eight at a time. So a division takes 11 to 21 cycles, depending on the size of the dividend.
   *
   * For two bits at a time, the question is not whether the divisor fits, but whether three, two or one times the divisor
   * fits. Three subtractions side by side answer it.

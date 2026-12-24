@@ -42,7 +42,8 @@ the branch may already be complete.
 Two causes: a wrong guess (kills younger than the branch) and Commit (`everything`: trap, interrupt, CSR
 access, MRET, refetch). If both want R at once, `everything` wins.
 A wrong branch is recovered from before Commit can see that it is done (see "Look ahead" below), so Commit never has an
-instruction in its hands that is being killed by a branch. An assertion in `ReorderBuffer` watches over that.
+instruction in its hands that is being killed by a branch. Assertions in `ReorderBuffer` watch over a part of that; its test
+and the random programs cover the rest.
 
 **Room.** Whether a block has room for a group (`canAccept`) is worked out in the cycle before (`Room.nextCycle`), and does not
 count what leaves meanwhile. So the answer comes from a register, and is sometimes "no" one cycle too long.
@@ -187,7 +188,7 @@ issued from T+1. A source that is not needed is enqueued as ready.
 ### LongLatencyUnit(config)
 
     input   slave Stream {tag, rd: Physical, funct3, a, b}
-    wakeup  master Flow(Physical)            in T, for a result in T+2 at the latest
+    wakeup  master Flow(Physical)            in T, for a result in exactly T+2
     result  master Flow {tag, rd, value}     drives both the register file and the completion
     recover in Recover
 
@@ -231,7 +232,8 @@ Contains the `CsrFile`.
     commitLoads, commitStores  out UInt(3 bits)
     csrSource  out Physical; csrReads out Bool; csrOperand in Bits(32)      borrows a register file read port
     csrResult  master Flow(PhysicalWrite)                in the cycle after the commit, which is that of the flush
-    trace      Vec(4) out {valid, pc, instruction, writesRd, rd, physical}   the core reads the value for it
+    trace      Vec(4) out {valid, pc, instruction, writesRd, rd, physical, isCsr, csrValue}   the core reads the value
+                                                 for it, except of a CSR instruction, which brings its own
     flush      out Recover                   from a register, always `everything`
     recover    in Recover                    the merged one, including flush
     deviceLoad slave Flow(Tag); deviceGo out Bool
@@ -250,7 +252,8 @@ trap, a violation (refetch the load itself), a CSR instruction, MRET. A `refetch
 An interrupt is noticed one cycle before it is taken (as in the dual-issue core, and with its cause kept), is taken
 between instructions, before the oldest unfinished one (so the buffer must not be empty), and never while `deviceGo` is
 high. After MRET, an interrupt that is not waiting yet lets one instruction finish first (`CsrFile`), or a fast timer could
-restart a division for ever. What was noticed is forgotten when a CSR write, trap or MRET changes whether interrupts are on.
+restart a division for ever. A CSR write, trap or MRET that changes whether interrupts are on flushes, and what was noticed
+before does not count in that cycle.
 `minstret` as seen by a CSR read counts exactly the instructions before it. Nothing commits in the cycle in which
 `flush` is valid.
 

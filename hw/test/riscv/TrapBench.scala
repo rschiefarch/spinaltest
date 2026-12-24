@@ -255,11 +255,23 @@ object TrapBench {
     new TrapBench("out-of-order", OutOfOrder())
   )
 
+  /** With fewer extensions. */
+  val dualIssueVariants = Seq(
+    new TrapBench("dual-issue, no floating point", DualIssue(floatingPoint = false)),
+    new TrapBench("dual-issue, no bit manipulation", DualIssue(bitManipulation = false)),
+    new TrapBench("dual-issue, neither", DualIssue(bitManipulation = false, floatingPoint = false))
+  )
+
   /** Small queues are full all the time, so this finds what the normal sizes hide. */
   val outOfOrderVariants = Seq(
     new TrapBench("out-of-order, small", OutOfOrder(OooConfig(robEntries = 16, physicalRegisters = 44, checkpoints = 2,
       integerQueueEntries = 8, longQueueEntries = 4, memoryQueueEntries = 4, loadQueueEntries = 4, storeQueueEntries = 4,
       fetchQueueEntries = 16, predictorEntries = 16, returnStackDepth = 4))),
+    // The smallest that there can be, and the one whose clock speed is in the README.
+    new TrapBench("out-of-order, tiny", OutOfOrder(OooConfig(robEntries = 8, physicalRegisters = 37, checkpoints = 2,
+      integerQueueEntries = 8, longQueueEntries = 4, memoryQueueEntries = 4, loadQueueEntries = 4, storeQueueEntries = 4,
+      fetchQueueEntries = 8, predictorEntries = 8, returnStackDepth = 2, historyEntries = 0))),
+    new TrapBench("out-of-order, medium", OutOfOrder(OooConfig.medium)),
     new TrapBench("out-of-order, no load speculation", OutOfOrder(OooConfig(speculateLoads = false)))
   )
 }

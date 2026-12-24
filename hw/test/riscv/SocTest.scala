@@ -96,6 +96,14 @@ class StressLockstepTest extends AnyFunSuite {
   }
 
   for {
+    core    <- TrapBench.dualIssueVariants
+    slowBus <- Seq(false, true)
+    seed    <- 201 to 206
+  } test(s"$core, random program $seed with traps matches the model${if (slowBus) ", slow bus" else ""}") {
+    core.lockstep(s"traps${seed}_$slowBus", TrapProgram(seed, length = 500, repeats = 4, core.extensions), seed, interrupts = true, holds = slowBus)
+  }
+
+  for {
     core    <- TrapBench.outOfOrderVariants
     slowBus <- Seq(false, true)
     seed    <- 101 to 115
@@ -116,6 +124,20 @@ class WildLockstepTest extends AnyFunSuite {
   } test(s"$core, wild program with $mix, on $hold") {
     val seed  = 10 * m + h + 1
     val stats = core.lockstepWith(s"wild_${m}_$h", WildProgram(seed, mix, extensions = core.extensions), seed, interrupts((m + h) % 3), hold, maxCycles = 1500000)
+    assert(stats.retired > 1000, s"too little happened: $stats")
+  }
+}
+
+/** Floating point where it is awkward, with every kind of interrupts and bus. */
+class FloatLockstepTest extends AnyFunSuite {
+  private val holds      = Seq(BusHold.never, BusHold.sometimes, BusHold.mostly, BusHold.oneIn31)
+  private val interrupts = Seq(Interrupts.Random, Interrupts.Never, Interrupts.SoonAgain)
+  for {
+    core <- TrapBench.cores if core.extensions.floatingPoint
+    seed <- 1 to 24
+  } test(s"$core, floating-point program $seed matches the model") {
+    val program = FloatProgram(seed, extensions = core.extensions, density = Seq(0, 50, 80, 100)(seed & 3))
+    val stats   = core.lockstepWith(s"float$seed", program, seed, interrupts(seed % 3), holds(seed % 4), maxCycles = 1500000)
     assert(stats.retired > 1000, s"too little happened: $stats")
   }
 }

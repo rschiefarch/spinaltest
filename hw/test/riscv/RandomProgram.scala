@@ -32,6 +32,9 @@ class ProgramVariant(seed: Int, extensions: Extensions) {
   private val floatDensity = Seq(5, 25, 60, 25, 60)(seed % 5)
   private val numbers      = new FloatNumbers(random)
 
+  /** A floating-point instruction with a random encoding may read any register, and the model has 0 in them. */
+  def clearRegisters(asm: Assembler): Unit = if (extensions.floatingPoint) for (r <- 1 until 32) asm.li(r, 0)
+
   /** Switches it on, and to a rounding mode that exists. */
   def startFloat(asm: Assembler, temporary: Int): Unit = if (extensions.floatingPoint) {
     asm.li(temporary, 0x2000)

@@ -51,8 +51,7 @@ object GenerateTimingVariants extends App {
     "dual-neither"  -> HardwareConfig.soc.copy(pipeline = DualIssue(bitManipulation = false, floatingPoint = false))
   )
   val large = Seq(
-    "medium-out-of-order" -> HardwareConfig.soc.copy(pipeline = OutOfOrder(OooConfig(robEntries = 32, physicalRegisters = 64,
-      checkpoints = 8, integerQueueEntries = 16, longQueueEntries = 4, memoryQueueEntries = 8, historyEntries = 64))),
+    "medium-out-of-order" -> HardwareConfig.soc.copy(pipeline = OutOfOrder(OooConfig.medium)),
     "out-of-order" -> HardwareConfig.soc.copy(pipeline = OutOfOrder())
   )
   for ((name, config) <- if (args.isEmpty) variants else (variants ++ large).filter { case (name, _) => args.contains(name) }) {

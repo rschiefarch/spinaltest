@@ -63,6 +63,7 @@ object StressProgram {
     mret()
 
     label("start")
+    variant.clearRegisters(asm)
     li(base, DATA)
     li(uart, MemoryMap.UART)
     li(gpio, MemoryMap.GPIO)
