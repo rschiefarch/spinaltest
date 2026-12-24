@@ -4,7 +4,10 @@ import spinal.core._
 import spinal.lib._
 
 /** What a processor understands besides RV32IM and the CSR instructions. */
-case class Extensions(compressed: Boolean = false)
+case class Extensions(
+    compressed: Boolean = false,     // C
+    bitManipulation: Boolean = false // Zba and Zbb
+)
 
 /** One finished instruction. The tests compare these with a software model. */
 case class RetireTrace() extends Bundle {

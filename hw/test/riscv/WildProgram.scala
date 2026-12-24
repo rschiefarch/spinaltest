@@ -270,7 +270,7 @@ object WildProgram {
       // labels of forward jumps land a few items later
       if (pendingLabels.nonEmpty && random.nextInt(2) == 0) label(pendingLabels.dequeue())
       val n = random.nextInt(mix.memory + mix.control + mix.devices + mix.arithmetic + mix.wrongPath)
-      if (extensions.compressed && random.nextInt(20) == 0) variant.overlapping(asm)
+      variant.extra(asm, register)
       if (n < mix.wrongPath) wrongPathItem()
       else if (n < mix.wrongPath + mix.memory) memoryItem()
       else if (n < mix.wrongPath + mix.memory + mix.control) controlItem()

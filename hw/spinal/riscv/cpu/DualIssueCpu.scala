@@ -10,7 +10,7 @@ case class IssueFacts() extends Bundle {
   val late               = Bool() // the result is not ready before Memory 2...
   val veryLate           = Bool() // ...or before Writeback
   val isMemory           = Bool()
-  val isMultiply         = Bool()
+  val usesFactors        = Bool() // multiplication, and what the bit unit does
   val isBranchOrJump     = Bool()
   val alwaysAlone        = Bool() // never part of a pair
 }
@@ -23,9 +23,9 @@ object IssueFacts {
     facts.readsRs2       := control.readsRs2
     facts.writesRd       := control.writesRd && instruction(11 downto 7) =/= 0
     facts.isMemory       := control.isLoad || control.isStore
-    facts.isMultiply     := control.isMulDiv && !instruction(14)
-    facts.late           := control.isLoad || control.isCsr || facts.isMultiply
-    facts.veryLate       := (control.isLoad && instruction(13 downto 12) =/= 2) || facts.isMultiply
+    facts.usesFactors    := (control.isMulDiv && !instruction(14)) || control.isBitOp
+    facts.late           := control.isLoad || control.isCsr || facts.usesFactors
+    facts.veryLate       := (control.isLoad && instruction(13 downto 12) =/= 2) || (control.isMulDiv && !instruction(14))
     facts.isBranchOrJump := control.isBranch || control.isJal || control.isJalr
     facts.alwaysAlone    := broken || control.illegal || control.isCsr || control.isEcall || control.isEbreak ||
       control.isMret || isDivide
@@ -117,6 +117,7 @@ class DualIssueCpu(
     val writesRd    = Bool() // already false for x0
     val late        = Bool() // the result is not ready before Memory 2...
     val veryLate    = Bool() // ...or before Writeback
+    val alu         = FastAluControl()
     val a, b        = Bits(32 bits) // what the ALU works on
     val rs2         = Bits(32 bits) // for stores, branches and multiplication. For JALR it holds rs1.
     val planA, planB, planRs2 = ForwardPlan()
@@ -125,6 +126,7 @@ class DualIssueCpu(
     def funct3: Bits     = instruction(14 downto 12)
     def isMemory: Bool   = control.isLoad || control.isStore
     def isMultiply: Bool = control.isMulDiv && !funct3(2)
+    def usesFactors: Bool = isMultiply || control.isBitOp
     def isDivide: Bool   = control.isMulDiv && funct3(2)
   }
 
@@ -132,6 +134,7 @@ class DualIssueCpu(
     val valid         = Vec.fill(2)(RegInit(False))
     val lanes         = Vec.fill(2)(Reg(Issued()))
     val guessedTarget = Reg(UInt(32 bits)) // of the instruction in the group that jumps, if Fetch thought that one does
+    val divides       = RegInit(False) // lane 1 has a division that is not done, so the pipeline waits
     val afterDataWait = RegInit(False) // for performance counting only
   }
 
@@ -145,6 +148,7 @@ class DualIssueCpu(
       val veryLate         = Reg(Bool())
       val isLoad, isStore  = Reg(Bool())
       val isMultiply       = Reg(Bool())
+      val isBitOp          = Reg(Bool())
       val misalignedAccess = Reg(Bool())
       val result           = Reg(Bits(32 bits)) // or the address of a load or store
       def rd: UInt         = instruction(11 downto 7).asUInt
@@ -153,11 +157,14 @@ class DualIssueCpu(
 
     // Units that the lanes share. A pair never contains two instructions for the same one.
     val memoryInLane1    = Reg(Bool())
-    val usesDevice       = Reg(Bool()) // a load or store of an address outside RAM
+    val usesDevice       = Reg(Bool()) // a load or store of an address outside RAM...
+    val deviceWaits      = RegInit(False) // ...that is not done, so the pipeline waits
     val memoryFunct3     = Reg(Bits(3 bits))
     val storeData        = Reg(Bits(32 bits))
     val factorA, factorB = Reg(SInt(33 bits))
     val multiplyLow      = Reg(Bool())
+    val bitOp            = Reg(BitOp())
+    val bitOpIsLess      = Reg(Bool())
 
     // The branch unit is shared too. When the group has no branch, it still checks that
     // Fetch went on to the instruction after lane 1.
@@ -287,18 +294,16 @@ class DualIssueCpu(
     toStore.data    := StoreAlignment.data(memory1.storeData, memory1.memoryFunct3)
     toStore.mask    := StoreAlignment.mask(address(1 downto 0), memory1.memoryFunct3)
 
-    // A device takes at least two cycles: one to accept the command, and one to answer. Whether to wait
-    // must be known early, because the whole pipeline waits. So it depends on registers only.
+    // A device takes at least two cycles: one to accept the command, and one to answer. The whole pipeline waits for
+    // it, so whether to wait has to be known at the very start of a cycle: there is a register for it.
     val device = new Area {
-      val finished = RegInit(False)
-      val waits    = memory1.valid(1) && memory1.usesDevice && !finished
-      val cmd      = io.dBus.cmd
-      cmd.valid   := waits && happens
+      val cmd = io.dBus.cmd
+      cmd.valid   := memory1.deviceWaits && happens
       cmd.address := address
       cmd.write   := isStore
       cmd.data    := toStore.data
       cmd.mask    := toStore.mask
-      finished    := waits && (cmd.ready || !happens)
+      when(cmd.ready || !happens) { memory1.deviceWaits := False }
     }
 
     val ram = new Area {
@@ -316,7 +321,7 @@ class DualIssueCpu(
     }
     val loadedWord = memory1.usesDevice ? io.dBus.readData | ram.loaded
 
-    val stall     = device.waits
+    val stall     = memory1.deviceWaits
     val fire      = memory1.valid(1) && !stall
     val completes = Vec(
       fire && memory1.valid(0) && !trapBeforeGroup,
@@ -375,6 +380,12 @@ class DualIssueCpu(
     forget.valid   := memory1.strayGuess && fire && !trapBeforeGroup
     forget.payload := memory1.branchPc
 
+    val bitUnit = new BitUnit
+    bitUnit.io.op     := memory1.bitOp
+    bitUnit.io.a      := memory1.factorA(31 downto 0).asBits
+    bitUnit.io.b      := memory1.factorB(31 downto 0).asBits
+    bitUnit.io.isLess := memory1.bitOpIsLess
+
     // ---- Hand over to Memory 2 ----
     for (l <- LANES) {
       val from = memory1.lanes(l)
@@ -385,7 +396,7 @@ class DualIssueCpu(
       to.writesRd      := from.writesRd
       to.isLoad        := from.isLoad
       to.isMultiply    := from.isMultiply
-      to.result        := from.isLoad ? loadedWord | from.result
+      to.result        := from.isLoad ? loadedWord | (from.isBitOp ? bitUnit.io.result | from.result)
     }
     memory2.loadedWord := loadedWord
     when(memory1.isCsr) { memory2.lanes(1).result := csr.io.readData }
@@ -428,10 +439,10 @@ class DualIssueCpu(
       val b       = follow(in.planB, in.b)
       val rs2     = follow(in.planRs2, in.rs2)
 
-      val alu = new Alu
-      alu.io.op := control.aluOp
-      alu.io.a  := a
-      alu.io.b  := b
+      val alu = new FastAlu
+      alu.io.control := in.alu
+      alu.io.a       := a
+      alu.io.b       := b
 
       val offset     = a(1 downto 0).asUInt + b(1 downto 0).asUInt // all that alignment depends on
       val misaligned = in.funct3(1 downto 0).mux(
@@ -451,7 +462,7 @@ class DualIssueCpu(
     // ---- Which lane uses the shared units? ----
     val control       = younger.control
     val memoryLane    = (older.valid && older.in.isMemory) ? U(0, 1 bits) | U(1, 1 bits)
-    val multiplyLane  = (older.valid && older.in.isMultiply) ? U(0, 1 bits) | U(1, 1 bits)
+    val multiplyLane  = (older.valid && older.in.usesFactors) ? U(0, 1 bits) | U(1, 1 bits)
     val branchInLane0 = older.valid && (older.control.isBranch || older.isJump)
     def pick[T <: Data](lane: UInt, value: Lane => T): T = lane.asBool ? value(younger) | value(older)
 
@@ -506,12 +517,12 @@ class DualIssueCpu(
     when(control.isEbreak) { exceptionCode := Cause.BREAKPOINT; exceptionValue := younger.in.pc.asBits }
 
     // ---- Lane 1: division, which makes the pipeline wait here ----
-    val divider    = new MulDiv(withMultiplier = false)
-    val isDivide   = younger.valid && younger.in.isDivide
-    val divideWait = isDivide && !divider.io.rsp.valid
+    val divider    = new Divider
+    val divideWait = execute.divides // the same as: there is a division, and not yet a response
     val stall      = memory1Logic.stall || divideWait
+    when(divider.io.finishing) { execute.divides := False }
     // Start only once the older instructions in Memory 1 can no longer discard this one.
-    divider.io.cmd.valid  := isDivide && !memory1Logic.stall && !redirected
+    divider.io.cmd.valid  := divideWait && !memory1Logic.stall && !redirected
     divider.io.cmd.funct3 := younger.in.funct3
     divider.io.cmd.a      := younger.a
     divider.io.cmd.b      := younger.rs2
@@ -530,6 +541,7 @@ class DualIssueCpu(
         to.isLoad           := from.control.isLoad
         to.isStore          := from.control.isStore
         to.isMultiply       := from.in.isMultiply
+        to.isBitOp          := from.control.isBitOp
         to.misalignedAccess := from.in.isMemory && from.misaligned && !from.control.illegal
         to.result           := from.alu.io.result
       }
@@ -537,6 +549,7 @@ class DualIssueCpu(
 
       memory1.memoryInLane1 := memoryLane.asBool
       memory1.usesDevice    := pick(memoryLane, _.in.isMemory) && !access.isRam
+      memory1.deviceWaits   := younger.valid && !divideWait && !redirected && pick(memoryLane, _.in.isMemory) && !access.isRam
       memory1.memoryFunct3  := pick(memoryLane, _.in.funct3)
       memory1.storeData     := pick(memoryLane, _.rs2)
 
@@ -546,6 +559,8 @@ class DualIssueCpu(
       memory1.factorA     := ((factorA.msb && (multiplyFunct3 === 1 || multiplyFunct3 === 2)) ## factorA).asSInt
       memory1.factorB     := ((factorB.msb && multiplyFunct3 === 1) ## factorB).asSInt
       memory1.multiplyLow := multiplyFunct3 === 0
+      memory1.bitOp       := pick(multiplyLane, _.control.bitOp)
+      memory1.bitOpIsLess := pick(multiplyLane, _.alu.io.result(0))
 
       memory1.branchInLane0  := branchInLane0
       memory1.isBranchOrJump := branch.control.isBranch || branch.isJump
@@ -632,6 +647,7 @@ class DualIssueCpu(
       issued.guessedTaken := head.guessedTaken
       issued.broken       := head.broken
       issued.control     := control
+      issued.alu         := FastAluControl(control.aluOp)
       issued.writesRd    := facts.writesRd
       issued.late        := facts.late
       issued.veryLate    := facts.veryLate
@@ -666,7 +682,7 @@ class DualIssueCpu(
 
     val pairing = new Area {
       val sameUnit  = (first.facts.isMemory && second.facts.isMemory) ||
-        (first.facts.isMultiply && second.facts.isMultiply) ||
+        (first.facts.usesFactors && second.facts.usesFactors) ||
         (first.facts.isBranchOrJump && second.facts.isBranchOrJump)
       // Fetch may guess that an ordinary instruction jumps. The branch unit notices, but it can
       // check only one of the two.
@@ -692,9 +708,11 @@ class DualIssueCpu(
       execute.valid(1)      := ready
       execute.lanes(0)      := first.issued
       execute.lanes(1)      := pairing.allowed ? second.issued | first.issued
+      execute.divides       := ready && first.issued.isDivide // never one of a pair
       execute.afterDataWait := first.valid && first.dataWait
     }
     when(memory1Logic.redirect.valid) {
+      execute.divides := False
       execute.valid.foreach(_ := False)
       execute.afterDataWait := False
     }
@@ -715,7 +733,7 @@ class DualIssueCpu(
 
   val decodeLogic = new Area {
     val decoded = Vec(fetchUnit.io.heads.map { head =>
-      val decoder = new Decoder
+      val decoder = new Decoder(bitManipulation = true)
       decoder.io.instruction := head.instruction
       val result = Decoded()
       result.fetched := head.payload

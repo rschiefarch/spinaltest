@@ -9,13 +9,15 @@ import scala.util.Random
 
 /** The 16-bit instructions, one by one. */
 class CompressedTest extends AnyFunSuite {
-  test("the expander agrees with the model on every 16-bit pattern") {
-    SimConfig.workspacePath(sys.props.getOrElse("sim.workspace", "simWorkspace")).compile(new Expander).doSim { dut =>
+  for (floatingPoint <- Seq(false, true))
+    test(s"the expander agrees with the model on every 16-bit pattern${if (floatingPoint) ", with floating point" else ""}") {
+    SimConfig.workspacePath(sys.props.getOrElse("sim.workspace", "simWorkspace")).workspaceName(s"Expander_$floatingPoint")
+      .compile(new Expander(floatingPoint)).doSim { dut =>
       var real = 0
       for (half <- 0 until 65536 if (half & 3) != 3) {
         dut.io.compressed #= half
         sleep(1)
-        val expected = CompressedModel.expand(half)
+        val expected = CompressedModel.expand(half, floatingPoint)
         assert(dut.io.instruction.toLong == (expected.getOrElse(half) & 0xffffffffL), f"for $half%04x")
         real += expected.size
       }
@@ -24,7 +26,7 @@ class CompressedTest extends AnyFunSuite {
   }
 
   test("what the assembler shortens means the same") {
-    val short = (0 until 65536).filter(half => (half & 3) != 3).flatMap(half => CompressedModel.expand(half)).distinct
+    val short = (0 until 65536).filter(half => (half & 3) != 3).flatMap(half => CompressedModel.expand(half, floatingPoint = true)).distinct
     for (word <- short; half <- Compressor(word)) assert(means(half) == canonical(word), f"for $word%08x, shortened to $half%04x")
     val missed = short.filter(Compressor(_).isEmpty)
     // Hints, such as a constant for x0, and shifts by nothing. No compiler writes them.
@@ -37,7 +39,7 @@ class CompressedTest extends AnyFunSuite {
     }
   }
 
-  private def means(half: Int) = canonical(CompressedModel.expand(half).get)
+  private def means(half: Int) = canonical(CompressedModel.expand(half, floatingPoint = true).get)
 
   /** ADD, XOR, OR and AND may have their operands the other way round, and ADDI rd, rs, 0 is a kind of ADD. */
   private def canonical(word: Int): Seq[Int] = {

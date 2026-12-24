@@ -10,7 +10,7 @@ case class Retired(pc: Long, write: Option[(Int, Long)]) {
   *
   * It shares no code with the hardware, so a mistake would have to be made twice,
   * independently, to go unnoticed. No CSRs or traps: other tests cover those.
-  * It always understands compressed instructions; whether a program has any is up to the program.
+  * It always understands compressed instructions; and bit manipulation; whether a program has any is up to the program.
   */
 class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
   private val ram  = new Array[Byte](ramBytes)
@@ -37,7 +37,7 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
     val here   = pc
     pc += length
 
-    val result: Option[Int] = i & 0x7f match {
+    val result: Option[Int] = BitModel.result(i, a, b).orElse(i & 0x7f match {
       case 0x37 => Some(i & 0xfffff000)
       case 0x17 => Some(here + (i & 0xfffff000))
       case 0x6f =>
@@ -78,7 +78,7 @@ class ReferenceModel(program: Seq[BigInt], ramBytes: Int) {
       case 0x33 if funct7 == 0x20 && funct3 == 0 => Some(a - b)
       case 0x33 => Some(alu(funct3, funct7 == 0x20, a, b))
       case opcode => sys.error(f"reference model: unsupported opcode $opcode%02x at $here%08x")
-    }
+    })
 
     val write = result.filter(_ => rd != 0)
     write.foreach(x(rd) = _)

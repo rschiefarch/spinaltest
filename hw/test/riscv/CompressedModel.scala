@@ -2,7 +2,7 @@ package riscv
 
 /** What the compressed instructions stand for, written from the specification without a look at the hardware. */
 object CompressedModel {
-  def expand(h: Int): Option[Int] = {
+  def expand(h: Int, floatingPoint: Boolean = false): Option[Int] = {
     def field(high: Int, low: Int) = (h >> low) & ((1 << (high - low + 1)) - 1)
     def bit(from: Int, to: Int)    = ((h >> from) & 1) << to
     val negative = (h >> 12 & 1) != 0
@@ -37,6 +37,8 @@ object CompressedModel {
         if (imm == 0) None else i(0x13, 0, rdS, 2, imm)
       case (0, 2) => i(0x03, 2, rdS, rsS, wordOffset)
       case (0, 6) => s(0x23, rdS, rsS, wordOffset)
+      case (0, 3) if floatingPoint => i(0x07, 2, rdS, rsS, wordOffset)
+      case (0, 7) if floatingPoint => s(0x27, rdS, rsS, wordOffset)
 
       case (1, 0) => i(0x13, 0, rd, rd, imm6)
       case (1, 1) => jal(1)
@@ -68,6 +70,8 @@ object CompressedModel {
       case (2, 4) if rd != 0  => i(0x67, 0, if (negative) 1 else 0, rd, 0)
       case (2, 4)             => if (negative) Some(0x00100073) else None
       case (2, 6) => s(0x23, rs2, 2, stackStore)
+      case (2, 3) if floatingPoint => i(0x07, 2, rd, 2, stackLoad)
+      case (2, 7) if floatingPoint => s(0x27, rs2, 2, stackStore)
       case _      => None
     }
   }

@@ -134,6 +134,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
 
     // Some(Some(v)): writes v to rd. Some(None): no register result. None: trapped.
     val outcome: Option[Option[Int]] = opcode match {
+      case 0x13 | 0x33 if extensions.bitManipulation && BitModel.result(i, a, bv).nonEmpty => Some(BitModel.result(i, a, bv))
       case 0x37 => Some(Some(i & 0xfffff000))
       case 0x17 => Some(Some(here + (i & 0xfffff000)))
       case 0x6f =>

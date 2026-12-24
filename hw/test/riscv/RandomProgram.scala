@@ -23,10 +23,27 @@ class ProgramVariant(seed: Int, extensions: Extensions) {
   /** Most compressed instructions can name only x8 to x15. So use these instead of x1 to x7, except the two link registers. */
   def register(n: Int): Int = if (extensions.compressed) Seq(0, Reg.ra, Reg.t0, 11, 12, 13, 14, 15)(n) else n
 
+  /** Now and then, one more instruction from an extension. `any` picks a register. */
+  def extra(asm: Assembler, any: => Int): Unit = {
+    if (extensions.compressed && random.nextInt(20) == 0) overlapping(asm)
+    if (extensions.bitManipulation && random.nextInt(8) == 0) bitManipulation(asm, any)
+  }
+
+  private def bitManipulation(asm: Assembler, any: => Int): Unit =
+    if (random.nextInt(3) == 0) {
+      val (function, funct3) = Seq(0x600 -> 1, 0x601 -> 1, 0x602 -> 1, 0x604 -> 1, 0x605 -> 1, 0x287 -> 5, 0x698 -> 5,
+        (0x600 | random.nextInt(32)) -> 5)(random.nextInt(8))
+      asm.aluImm(funct3, any, any, function)
+    } else {
+      val (funct7, funct3) = Seq(0x10 -> 2, 0x10 -> 4, 0x10 -> 6, 0x20 -> 7, 0x20 -> 6, 0x20 -> 4, 0x05 -> 4, 0x05 -> 5, 0x05 -> 6,
+        0x05 -> 7, 0x30 -> 1, 0x30 -> 5, 0x04 -> 4)(random.nextInt(13))
+      asm.alu(funct7, funct3, any, any, if (funct7 == 4) 0 else any)
+    }
+
   /** Only for compressed instructions: enters code in the middle of an instruction, where another one happens to start.
     * What is there depends on where one begins to read, and the branch predictor sees both.
     */
-  def overlapping(asm: Assembler): Unit = {
+  private def overlapping(asm: Assembler): Unit = {
     def r = register(1 + random.nextInt(7))
     val (a, b) = (r, r)
     asm.half(6 << 7 | random.nextInt(2) << 12 | 0x63 | (a & 1) << 15) // BEQ or BNE a, b, to the middle of the next one
@@ -81,7 +98,7 @@ object RandomProgram {
     label("again")
     for (i <- 0 until length) {
       label(s"step$i")
-      if (extensions.compressed && random.nextInt(20) == 0) variant.overlapping(asm)
+      variant.extra(asm, register)
       random.nextInt(100) match {
         case n if n < 25 => // register-register, including SUB and SRA
           val funct3 = random.nextInt(8)

@@ -75,7 +75,7 @@ object StressProgram {
     li(counter, repeats)
     label("again")
 
-    for (i <- 0 until passages) random.nextInt(12) match {
+    for (i <- 0 until passages) { variant.extra(asm, register); random.nextInt(12) match {
       case 0 => // a store whose address is known late, then loads that may or may not overlap
         lateOffset()
         add(address, base, late)
@@ -150,7 +150,7 @@ object StressProgram {
           add(address, base, late)
           lw(register, 0, address)
         }
-    }
+    }}
     addi(counter, counter, -1)
     beqz(counter, "finish")
     j("again")

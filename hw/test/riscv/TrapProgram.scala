@@ -96,13 +96,10 @@ object TrapProgram {
 
     for (i <- 0 until length) {
       label(s"step$i")
-      if (extensions.compressed) random.nextInt(25) match {
-        case 0 => variant.overlapping(asm)
-        case 1 => // patterns without a meaning, and C.EBREAK
-          half(Seq(0x0000, 0x2000, 0x6000, 0x8000, 0xa000, 0xe000, 0x6101, 0x6081, 0x9001, 0x9c01, 0x9c41, 0x1002, 0x2002, 0x4002,
-            0x6002, 0x8002, 0x9002, 0xa002, 0xe002)(random.nextInt(19)))
-        case _ =>
-      }
+      variant.extra(asm, register)
+      if (extensions.compressed && random.nextInt(25) == 0) // patterns without a meaning, and C.EBREAK
+        half(Seq(0x0000, 0x2000, 0x6000, 0x8000, 0xa000, 0xe000, 0x6101, 0x6081, 0x9001, 0x9c01, 0x9c41, 0x1002, 0x2002, 0x4002,
+          0x6002, 0x8002, 0x9002, 0xa002, 0xe002)(random.nextInt(19)))
       val forward = s"step${math.min(i + 1 + random.nextInt(4), length)}"
       random.nextInt(100) match {
         case n if n < 20 =>

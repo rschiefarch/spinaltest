@@ -22,7 +22,8 @@ class Alu extends Component {
     AluOp.SRL  -> (io.a |>> shift),
     AluOp.SRA  -> (io.a.asSInt >> shift).asBits, // SInt shifts copy the sign bit
     AluOp.OR   -> (io.a | io.b),
-    AluOp.AND  -> (io.a & io.b)
+    AluOp.AND  -> (io.a & io.b),
+    default    -> B(0, 32 bits) // for bit manipulation there is FastAlu
   )
 }
 

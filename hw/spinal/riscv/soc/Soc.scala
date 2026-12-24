@@ -21,7 +21,7 @@ sealed trait Pipeline {
 case object FiveStage  extends Pipeline // the easiest to follow
 case object SevenStage extends Pipeline // a faster clock
 case object DualIssue  extends Pipeline { // nine stages, up to two instructions per cycle
-  override def extensions: Extensions = Extensions(compressed = true)
+  override def extensions: Extensions = Extensions(compressed = true, bitManipulation = true)
 }
 
 /** Up to four instructions per cycle, in any order that gives the right result. */
