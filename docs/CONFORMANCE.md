@@ -10,7 +10,7 @@ Without the first step the suite is cancelled with a message, and the rest of `s
 
 ## Results, 2026-12-25
 
-Measured on commit `@COMMIT@`, with every core at its usual sizes.
+Measured on commit `b943c93`, with every core at its usual sizes.
 
 | Suite | Tests | 5-stage | 7-stage | Dual-issue | Out-of-order | Not applicable |
 |---|---|---|---|---|---|---|
