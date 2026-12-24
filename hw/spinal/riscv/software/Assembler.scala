@@ -171,11 +171,34 @@ class Assembler(compress: Int => Boolean = _ => false) {
   def ebreak(): Unit = instruction(_ => 0x00100073L)
   def mret(): Unit   = instruction(_ => 0x30200073L)
   def wfi(): Unit    = instruction(_ => 0x10500073L)
+  /** An instruction that has been encoded already. */
+  def encoded(value: Int): Unit = instruction(_ => value & 0xffffffffL)
+
+  // Floating point. The first operand of most is a floating-point register: f0 to f31 are 0 to 31 here.
+  def flw(rd: Int, imm: Int, base: Int): Unit  = iType(imm, base, 2, rd, 0x07)
+  def fsw(rs2: Int, imm: Int, base: Int): Unit = encoded((imm >> 5) << 25 | rs2 << 20 | base << 15 | 2 << 12 | (imm & 31) << 7 | 0x27)
+  private def fOp(funct7: Int, rs2: Int, rs1: Int, funct3: Int, rd: Int): Unit = rType(funct7, rs2, rs1, funct3, rd, 0x53)
+  private val DYNAMIC = 7 // the rounding mode is the one in the CSR `frm`
+  def fadd(rd: Int, a: Int, b: Int): Unit = fOp(0x00, b, a, DYNAMIC, rd)
+  def fsub(rd: Int, a: Int, b: Int): Unit = fOp(0x04, b, a, DYNAMIC, rd)
+  def fmul(rd: Int, a: Int, b: Int): Unit = fOp(0x08, b, a, DYNAMIC, rd)
+  def fdiv(rd: Int, a: Int, b: Int): Unit = fOp(0x0c, b, a, DYNAMIC, rd)
+  def fsqrt(rd: Int, a: Int): Unit        = fOp(0x2c, 0, a, DYNAMIC, rd)
+  /** a * b + c, rounded once */
+  def fmadd(rd: Int, a: Int, b: Int, c: Int): Unit = encoded(c << 27 | b << 20 | a << 15 | DYNAMIC << 12 | rd << 7 | 0x43)
+  def fmvS(rd: Int, a: Int): Unit        = fOp(0x10, a, a, 0, rd)
+  def fltS(rd: Int, a: Int, b: Int): Unit = fOp(0x50, b, a, 1, rd) // to an integer register
+  def fcvtWS(rd: Int, a: Int): Unit      = fOp(0x60, 0, a, 1, rd) // to an integer register, towards zero
+  def fcvtSW(rd: Int, rs1: Int): Unit    = fOp(0x68, 0, rs1, DYNAMIC, rd) // from an integer register
+  def fmvXW(rd: Int, a: Int): Unit       = fOp(0x70, 0, a, 0, rd)
+  def fmvWX(rd: Int, rs1: Int): Unit     = fOp(0x78, 0, rs1, 0, rd)
+
   private def csrOp(funct3: Int, rd: Int, csr: Int, source: Int): Unit =
     instruction(_ => (csr.toLong << 20) | (source << 15) | (funct3 << 12) | (rd << 7) | 0x73)
   def csrrw(rd: Int, csr: Int, rs1: Int): Unit      = csrOp(1, rd, csr, rs1)
   def csrrs(rd: Int, csr: Int, rs1: Int): Unit      = csrOp(2, rd, csr, rs1)
   def csrrc(rd: Int, csr: Int, rs1: Int): Unit      = csrOp(3, rd, csr, rs1)
+  def csrrwi(rd: Int, csr: Int, bits5: Int): Unit   = csrOp(5, rd, csr, bits5)
   def csrrsi(rd: Int, csr: Int, bits5: Int): Unit   = csrOp(6, rd, csr, bits5)
   def csrrci(rd: Int, csr: Int, bits5: Int): Unit   = csrOp(7, rd, csr, bits5)
   def csrr(rd: Int, csr: Int): Unit                 = csrrs(rd, csr, zero)

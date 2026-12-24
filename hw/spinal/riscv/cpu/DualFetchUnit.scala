@@ -119,7 +119,8 @@ object GuessedTargets {
   * @param predictorEntries of the branch table
   * @param historyEntries   of each of the two branch history tables
   */
-class DualFetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth: Int, historyEntries: Int) extends Component {
+class DualFetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth: Int, historyEntries: Int,
+    floatingPoint: Boolean = false) extends Component {
   require(isPow2(returnStackDepth))
   private val HALFWORDS    = 16
   private val INSTRUCTIONS = 8
@@ -356,7 +357,7 @@ class DualFetchUnit(resetVector: BigInt, predictorEntries: Int, returnStackDepth
       val broken = low.long && low.jumps
       val jumps  = low.jumps || (low.long && high.jumps)
 
-      val expander = new Expander
+      val expander = new Expander(floatingPoint)
       expander.io.compressed := low.bits
       val instruction = low.long ? (high.bits ## low.bits) | expander.io.instruction
     }

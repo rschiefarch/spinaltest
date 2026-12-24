@@ -20,8 +20,10 @@ sealed trait Pipeline {
 }
 case object FiveStage  extends Pipeline // the easiest to follow
 case object SevenStage extends Pipeline // a faster clock
-case object DualIssue  extends Pipeline { // nine stages, up to two instructions per cycle
-  override def extensions: Extensions = Extensions(compressed = true, bitManipulation = true)
+
+/** Ten stages, up to two instructions per cycle. It always has compressed instructions, the other extensions if wanted. */
+case class DualIssue(bitManipulation: Boolean = true, floatingPoint: Boolean = true) extends Pipeline {
+  override def extensions: Extensions = Extensions(compressed = true, bitManipulation, floatingPoint)
 }
 
 /** Up to four instructions per cycle, in any order that gives the right result. */
@@ -34,7 +36,7 @@ case class SocConfig(
     returnStackDepth: Int = 8,  // 0 builds the predictor without a return stack
     historyEntries: Int = 256,  // of each branch history table, for the dual-issue CPU
     program: Seq[BigInt] = Nil,
-    pipeline: Pipeline = DualIssue
+    pipeline: Pipeline = DualIssue()
 )
 
 /** The complete chip: CPU, RAM, UART, GPIO and timer. */
@@ -49,7 +51,8 @@ class Soc(config: SocConfig) extends Component {
   val cpu: Core = config.pipeline match {
     case FiveStage  => new Cpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
     case SevenStage => new SevenStageCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
-    case DualIssue  => new DualIssueCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth, config.historyEntries, config.ramBytes)
+    case dual: DualIssue =>
+      new DualIssueCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth, config.historyEntries, config.ramBytes, dual.extensions)
     case OutOfOrder(core) =>
       // Only RAM may be read early. Everything else, even an address where there is nothing, is read in order.
       new OutOfOrderCpu(MemoryMap.RAM, core.copy(isPlainMemory = _ < config.ramBytes))

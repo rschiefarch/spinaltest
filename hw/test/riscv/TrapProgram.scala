@@ -65,6 +65,7 @@ object TrapProgram {
     blt(Reg.s4, Reg.zero, "return") // an interrupt returns to the same instruction
     skipInstruction(asm, Reg.s5, extensions)
     csr(1, 0, 0x341, Reg.s5)
+    variant.startFloat(asm, Reg.a7)
     label("return")
     mret()
 
@@ -79,6 +80,9 @@ object TrapProgram {
     li(Reg.s10, 0x800)
     li(Reg.s4, HANDLER)
     csr(1, 0, 0x305, Reg.s4)
+    variant.startFloat(asm, Reg.a7)
+    variant.initializeFloat(asm, register)
+    if (extensions.floatingPoint) li(Reg.sp, DATA) // some of the 16-bit patterns below load and store there
     li(counter, repeats)
     label("again")
     csr(1, 0, 0x304, Reg.s8)
@@ -96,7 +100,7 @@ object TrapProgram {
 
     for (i <- 0 until length) {
       label(s"step$i")
-      variant.extra(asm, register)
+      variant.extra(asm, register, floatBase = base)
       if (extensions.compressed && random.nextInt(25) == 0) // patterns without a meaning, and C.EBREAK
         half(Seq(0x0000, 0x2000, 0x6000, 0x8000, 0xa000, 0xe000, 0x6101, 0x6081, 0x9001, 0x9c01, 0x9c41, 0x1002, 0x2002, 0x4002,
           0x6002, 0x8002, 0x9002, 0xa002, 0xe002)(random.nextInt(19)))
@@ -218,7 +222,7 @@ object TrapProgram {
     }
     label(s"step$length")
     addi(counter, counter, -1)
-    bnez(counter, "again")
+    variant.repeat(asm, counter, "again")
     csr(7, 0, 0x300, 8)
     li(Reg.t5, MemoryMap.GPIO)
     li(Reg.t6, DONE)

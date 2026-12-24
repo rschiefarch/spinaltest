@@ -58,6 +58,7 @@ object StressProgram {
     blt(s4, zero, "return")
     TrapProgram.skipInstruction(asm, s5, extensions)
     csrw(0x341, s5)
+    variant.startFloat(asm, a7)
     label("return")
     mret()
 
@@ -72,10 +73,12 @@ object StressProgram {
     li(s8, 0x880)
     csrw(0x304, s8)
     csrrsi(zero, 0x300, 8)
+    variant.startFloat(asm, a7)
+    variant.initializeFloat(asm, register)
     li(counter, repeats)
     label("again")
 
-    for (i <- 0 until passages) { variant.extra(asm, register); random.nextInt(12) match {
+    for (i <- 0 until passages) { variant.extra(asm, register, floatBase = base); random.nextInt(12) match {
       case 0 => // a store whose address is known late, then loads that may or may not overlap
         lateOffset()
         add(address, base, late)

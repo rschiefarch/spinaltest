@@ -4,6 +4,9 @@ import spinal.core._
 import spinal.lib._
 
 object Csr {
+  val FFLAGS    = 0x001
+  val FRM       = 0x002
+  val FCSR      = 0x003
   val MSTATUS   = 0x300
   val MISA      = 0x301
   val MIE       = 0x304
@@ -30,6 +33,7 @@ object Csr {
     MINSTRETH, CYCLE, INSTRET, CYCLEH, INSTRETH, MVENDORID, MARCHID, MIMPID, MHARTID)
 
   def exists(address: UInt): Bool     = all.map(address === _).reduce(_ || _)
+  def isFloat(address: UInt): Bool    = address === FFLAGS || address === FRM || address === FCSR
   def isReadOnly(address: UInt): Bool = address(11 downto 10) === 3
 }
 
@@ -54,9 +58,10 @@ case class Trap() extends Bundle {
 /** Machine-mode control and status registers: traps, interrupt enables, counters.
   *
   * @param retiredBits enough bits for the most instructions that can finish in one cycle
-  * @param compressed  there are compressed instructions, so a program may continue at any even address
+  * @param extensions  with compressed instructions, a program may continue at any even address. Floating point has
+  *                    registers of its own here.
   */
-class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Component {
+class CsrFile(retiredBits: Int = 2, extensions: Extensions = Extensions()) extends Component {
   val io = new Bundle {
     val address   = in UInt (12 bits)
     val readData  = out Bits (32 bits)
@@ -72,7 +77,15 @@ class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Compone
     val interrupt         = master Flow (UInt(4 bits)) // pending and enabled, with its cause
 
     val retired = in UInt (retiredBits bits) // number of instructions finished in this cycle
+
+    val float = if (extensions.floatingPoint) new Bundle {
+      val used     = in Bool ()          // an instruction with floating point has finished
+      val flags    = in Bits (5 bits)    // to be set
+      val rounding = out Bits (3 bits)
+      val isOff    = out Bool ()         // its instructions are illegal until a program switches them on
+    } else null
   }
+  import extensions.{compressed, floatingPoint}
 
   private val interruptsOn         = RegInit(False) // mstatus.MIE
   private val previousInterruptsOn = RegInit(False) // mstatus.MPIE
@@ -108,6 +121,20 @@ class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Compone
   io.interrupt.valid   := waiting && !letOneFinish
   io.interrupt.payload := externalPending ? U(Cause.EXTERNAL_INTERRUPT, 4 bits) | U(Cause.TIMER_INTERRUPT, 4 bits)
 
+  /** The flags and the rounding mode, and in mstatus: 0 for off, 1 initial, 2 clean, 3 changed since the program said so.
+    * An operating system saves the registers of a program only if they have changed.
+    */
+  private val float = floatingPoint generate new Area {
+    val status   = RegInit(U(0, 2 bits))
+    val flags    = RegInit(B(0, 5 bits))
+    val rounding = RegInit(B(0, 3 bits))
+    val isHere   = Csr.isFloat(io.address)
+    flags := flags | io.float.flags
+    when(io.float.used || (io.write.valid && isHere)) { status := 3 }
+    io.float.rounding := rounding
+    io.float.isOff    := status === 0
+  }
+
   // ---- Reads ----
   io.readData := 0
   switch(io.address) {
@@ -115,8 +142,12 @@ class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Compone
       io.readData(3)            := interruptsOn
       io.readData(7)            := previousInterruptsOn
       io.readData(12 downto 11) := B"11" // MPP: machine mode is the only mode
+      if (floatingPoint) {
+        io.readData(14 downto 13) := float.status.asBits
+        io.readData(31)           := float.status === 3
+      }
     }
-    is(Csr.MISA) { io.readData := B(0x40001100L | (if (compressed) 1 << 2 else 0), 32 bits) } // RV32, I, M, and C
+    is(Csr.MISA) { io.readData := B(0x40001100L | (if (compressed) 1 << 2 else 0) | (if (floatingPoint) 1 << 5 else 0), 32 bits) } // RV32, I, M
     is(Csr.MIE) {
       io.readData(7)  := timerEnable
       io.readData(11) := externalEnable
@@ -135,6 +166,11 @@ class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Compone
     is(Csr.MINSTRET, Csr.INSTRET) { io.readData := minstret(31 downto 0).asBits }
     is(Csr.MINSTRETH, Csr.INSTRETH) { io.readData := minstret(63 downto 32).asBits }
     is(Csr.MVENDORID, Csr.MARCHID, Csr.MIMPID, Csr.MHARTID) {}
+    if (floatingPoint) {
+      is(Csr.FFLAGS) { io.readData(4 downto 0) := float.flags }
+      is(Csr.FRM) { io.readData(2 downto 0) := float.rounding }
+      is(Csr.FCSR) { io.readData(7 downto 0) := float.rounding ## float.flags }
+    }
   }
 
   // ---- Writes ----
@@ -144,6 +180,7 @@ class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Compone
       is(Csr.MSTATUS) {
         interruptsOn         := data(3)
         previousInterruptsOn := data(7)
+        if (floatingPoint) float.status := data(14 downto 13).asUInt
       }
       is(Csr.MIE) {
         timerEnable    := data(7)
@@ -162,6 +199,14 @@ class CsrFile(retiredBits: Int = 2, compressed: Boolean = false) extends Compone
       is(Csr.MCYCLEH) { mcycle := data.asUInt @@ mcycle(31 downto 0) }
       is(Csr.MINSTRET) { minstret := minstret(63 downto 32) @@ data.asUInt }
       is(Csr.MINSTRETH) { minstret := data.asUInt @@ minstret(31 downto 0) }
+      if (floatingPoint) {
+        is(Csr.FFLAGS) { float.flags := data(4 downto 0) }
+        is(Csr.FRM) { float.rounding := data(2 downto 0) }
+        is(Csr.FCSR) {
+          float.flags    := data(4 downto 0)
+          float.rounding := data(7 downto 5)
+        }
+      }
     }
   }
 

@@ -40,16 +40,18 @@ case class Control() extends Bundle {
   val isMret     = Bool()
   val isBitOp    = Bool() // one for the bit unit, namely...
   val bitOp      = BitOp()
+  val isFloat    = Bool() // it uses the floating-point registers. FloatControl has the rest.
 }
 
 /** Turns a 32-bit RV32IM instruction into control signals, and with `bitManipulation` those of Zba and Zbb too.
+  * `floatingPoint` adds those of F, as far as the integer part of the processor has to do with them.
   * Purely combinational.
   *
   * The style to notice: every output gets a default first, and the `switch` then
   * overrides only what differs. In SpinalHDL the last assignment wins, and a
   * signal left unassigned on some path is reported as a latch error.
   */
-class Decoder(bitManipulation: Boolean = false) extends Component {
+class Decoder(bitManipulation: Boolean = false, floatingPoint: Boolean = false) extends Component {
   val io = new Bundle {
     val instruction = in Bits (32 bits)
     val control     = out(Control())
@@ -93,6 +95,7 @@ class Decoder(bitManipulation: Boolean = false) extends Component {
   c.isMret    := False
   c.isBitOp   := False
   c.bitOp     := BitOp.SH1ADD
+  c.isFloat   := False
 
   switch(instruction(6 downto 0)) {
     is(B"0110111") { // LUI
@@ -245,6 +248,18 @@ class Decoder(bitManipulation: Boolean = false) extends Component {
         is(B"0000101" ## B"110") { forUnit(BitOp.MAX); c.aluOp := AluOp.SLT }
         is(B"0000101" ## B"111") { forUnit(BitOp.MAX); c.aluOp := AluOp.SLTU }
       }
+    }
+  }
+  if (floatingPoint) {
+    when(FloatControl.isFloat(instruction)) {
+      c.isFloat := True
+      c.illegal := !FloatControl.isLegal(instruction)
+      // The address of a load or store, or a number to convert, comes from an integer register.
+      c.isLoad   := instruction(6 downto 0) === B"0000111"
+      c.isStore  := instruction(6 downto 0) === B"0100111"
+      c.readsRs1 := !instruction(6) || FloatControl.readsInteger(instruction)
+      c.writesRd := FloatControl.writesInteger(instruction)
+      when(instruction(5)) { c.immediate := immS }
     }
   }
 }

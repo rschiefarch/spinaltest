@@ -24,9 +24,65 @@ class ProgramVariant(seed: Int, extensions: Extensions) {
   def register(n: Int): Int = if (extensions.compressed) Seq(0, Reg.ra, Reg.t0, 11, 12, 13, 14, 15)(n) else n
 
   /** Now and then, one more instruction from an extension. `any` picks a register. */
-  def extra(asm: Assembler, any: => Int): Unit = {
+  def extra(asm: Assembler, any: => Int): Unit = extra(asm, any, floatBase = -1)
+
+  /** @param floatBase holds the address of eight words in RAM. Without it, no floating point. */
+  def extra(asm: Assembler, any: => Int, floatBase: Int): Unit = {
+    if (extensions.floatingPoint && floatBase >= 0)
+      while (random.nextInt(100) < floatDensity) floatingPoint(asm, any, floatBase)
     if (extensions.compressed && random.nextInt(20) == 0) overlapping(asm)
     if (extensions.bitManipulation && random.nextInt(8) == 0) bitManipulation(asm, any)
+  }
+
+  private val floatDensity = Seq(5, 25, 60, 25, 60)(seed % 5)
+  private val numbers      = new FloatNumbers(random)
+
+  /** Switches it on, and to a rounding mode that exists. */
+  def startFloat(asm: Assembler, temporary: Int): Unit = if (extensions.floatingPoint) {
+    asm.li(temporary, 0x2000)
+    asm.csrrs(0, 0x300, temporary)
+    asm.csrrci(0, 0x002, 4)
+  }
+
+  /** The registers hold anything after power-up, so give them values. */
+  def initializeFloat(asm: Assembler, any: => Int): Unit = if (extensions.floatingPoint) for (f <- 0 until 32) asm.fmvWX(f, any)
+
+  /** Back to the start of the program, which with floating point can be too far away for a branch. */
+  def repeat(asm: Assembler, counter: Int, start: String): Unit =
+    if (extensions.floatingPoint) {
+      asm.beqz(counter, "enough")
+      asm.j(start)
+      asm.label("enough")
+    } else asm.bnez(counter, start)
+
+  private def floatingPoint(asm: Assembler, any: => Int, base: Int): Unit = {
+    import FloatInstructions._
+    def f    = 8 + random.nextInt(if (random.nextInt(4) == 0) 8 else 4)
+    def mode = random.nextInt(40) match { case 0 => 5; case 1 => 6; case n if n < 20 => 7; case n => n % 5 }
+    val cheap = all.filterNot(kind => Set("fdiv", "fsqrt")(kind._1))
+    random.nextInt(24) match {
+      case n if n < 10 =>
+        val kind = if (random.nextInt(6) == 0) all(random.nextInt(all.size)) else cheap(random.nextInt(cheap.size))
+        val toX  = Seq("fle", "flt", "feq", "fcvt.w.s", "fcvt.wu.s", "fmv.x.w", "fclass").contains(kind._1)
+        val ofX  = Seq("fcvt.s.w", "fcvt.s.wu", "fmv.w.x").contains(kind._1)
+        asm.encoded(encode(random, kind, if (toX) any else f, if (ofX) any else f, f, f, mode))
+      case n if n < 14 => asm.flw(f, 4 * random.nextInt(8), base)
+      case n if n < 17 => asm.fsw(f, 4 * random.nextInt(8), base)
+      case n if n < 20 => // a number with a reason
+        val r = any
+        asm.li(r, numbers.any())
+        asm.fmvWX(f, r)
+      case 20 | 21 => asm.csrrs(any, 1 + random.nextInt(3), 0)
+      case 22      => // set or clear flags, or the rounding mode, even to one that does not exist
+        if (random.nextBoolean()) asm.csrrci(any, 1, 31)
+        else asm.csrrwi(any, 2, if (random.nextInt(8) == 0) 5 + random.nextInt(3) else random.nextInt(5))
+      case 23      => // off, or as if nothing had changed
+        if (random.nextInt(4) == 0) {
+          val r = any
+          asm.li(r, if (random.nextBoolean()) 0x6000 else 0x4000)
+          asm.csrrc(0, 0x300, r)
+        } else asm.encoded((random.nextInt() & ~0xfff) | any << 7 | Seq(0x43, 0x47, 0x4b, 0x4f, 0x53, 0x53)(random.nextInt(6))) // anything
+    }
   }
 
   private def bitManipulation(asm: Assembler, any: => Int): Unit =

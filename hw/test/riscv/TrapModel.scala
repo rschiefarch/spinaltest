@@ -16,7 +16,7 @@ case class Access(address: Long, write: Boolean, mask: Int, data: Long) {
   * the specification.)
   */
 class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
-  import extensions.compressed
+  import extensions.{compressed, floatingPoint}
 
   val ram = new Array[Byte](ramBytes)
   val x   = new Array[Int](32)
@@ -27,6 +27,13 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
   var causeInterrupt = false
   var causeCode      = 0
   var minstret       = 0L
+
+  val f           = new Array[Int](32)
+  var floatStatus = 0 // off
+  var floatFlags  = 0
+  var rounding    = 0
+  /** Writes to the floating-point registers that the test bench has not seen yet. */
+  val floatWrites = mutable.Queue[(Int, Long)]()
 
   val accesses   = mutable.Queue[Access]()
   val trapCounts = mutable.Map[String, Int]().withDefaultValue(0)
@@ -65,8 +72,11 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
   private def b(v: Boolean, bit: Int) = if (v) 1 << bit else 0
 
   private def readCsr(a: Int, rd: Int): Int = a match {
-    case 0x300 => b(mie, 3) | b(mpie, 7) | (3 << 11)
-    case 0x301 => 0x40001100 | b(compressed, 2)
+    case 0x300 => b(mie, 3) | b(mpie, 7) | (3 << 11) | floatStatus << 13 | b(floatStatus == 3, 31)
+    case 0x301 => 0x40001100 | b(compressed, 2) | b(floatingPoint, 5)
+    case 0x001 => floatFlags
+    case 0x002 => rounding
+    case 0x003 => rounding << 5 | floatFlags
     case 0x304 => b(mtie, 7) | b(meie, 11)
     case 0x305 => mtvec
     case 0x340 => mscratch
@@ -84,7 +94,13 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
   /** Returns true if the retired-instruction counter was written (which replaces its increment). */
   private def writeCsr(a: Int, v: Int): Boolean = {
     a match {
-      case 0x300 => mie = (v & 8) != 0; mpie = (v & 0x80) != 0
+      case 0x300 =>
+        mie = (v & 8) != 0
+        mpie = (v & 0x80) != 0
+        if (floatingPoint) floatStatus = v >> 13 & 3
+      case 0x001 => floatFlags = v & 31; floatStatus = 3
+      case 0x002 => rounding = v & 7; floatStatus = 3
+      case 0x003 => floatFlags = v & 31; rounding = v >> 5 & 7; floatStatus = 3
       case 0x304 => mtie = (v & 0x80) != 0; meie = (v & 0x800) != 0
       case 0x305 => mtvec = v & ~3
       case 0x340 => mscratch = v
@@ -106,10 +122,10 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
   }
 
   private def execute(): Option[Retired] = {
-    require(inRam(pc) && (pc & (if (compressed) 1 else 3)) == 0, f"model: pc $pc%08x")
+    require(inRam(pc) && (pc & (if (compressed) 1 else 3)) == 0, f"model: pc $pc%08x, last trap $lastTrapped")
     val length = if (compressed && (read(pc, 2) & 3) != 3) 2 else 4
     // One without a meaning stays as it is: 16 bits, whose opcode is not one of those below.
-    val i      = if (length == 4) read(pc, 4) else CompressedModel.expand(read(pc, 2)).getOrElse(read(pc, 2))
+    val i      = if (length == 4) read(pc, 4) else CompressedModel.expand(read(pc, 2), floatingPoint).getOrElse(read(pc, 2))
     val opcode = i & 0x7f
     val rd     = (i >>> 7) & 31
     val funct3 = (i >>> 12) & 7
@@ -128,13 +144,46 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
       enter(interrupt = false, code, here, value)
       None
     }
-    def illegal = trap(2, i, "illegal")
+    // A compressed instruction with a meaning is illegal only while floating point is off. Then the hardware does not say
+    // which one it was.
+    def illegal = trap(2, if (length == 2 && (i & 3) == 3) 0 else i, "illegal")
+    val floatOn = floatingPoint && floatStatus != 0
+    def writeFloat(value: Int): Unit = { f(rd) = value; floatWrites += rd -> u(value) }
     def jump(target: Int): Option[Option[Int]] =
       if (!compressed && (target & 2) != 0) None else { next = target; Some(Some(here + length)) }
 
     // Some(Some(v)): writes v to rd. Some(None): no register result. None: trapped.
     val outcome: Option[Option[Int]] = opcode match {
       case 0x13 | 0x33 if extensions.bitManipulation && BitModel.result(i, a, bv).nonEmpty => Some(BitModel.result(i, a, bv))
+      case 0x07 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53 if !floatOn => illegal; None
+      case 0x07 | 0x27 if funct3 != 2 => illegal; None
+      case 0x07 =>
+        val address = a + immI
+        if ((address & 3) != 0) { trap(4, address, "misaligned load"); None }
+        else {
+          accesses += Access(u(address), write = false, 0, 0)
+          floatStatus = 3
+          writeFloat(read(address, 4))
+          Some(None)
+        }
+      case 0x27 =>
+        val address = a + (((i >> 25) << 5) | rd)
+        if ((address & 3) != 0) { trap(6, address, "misaligned store"); None }
+        else {
+          val value = f(i >>> 20 & 31)
+          accesses += Access(u(address), write = true, 15, u(value))
+          if (inRam(address)) for (lane <- 0 until 4) ram(address + lane) = (value >> (8 * lane)).toByte
+          floatStatus = 3
+          Some(None)
+        }
+      case 0x43 | 0x47 | 0x4b | 0x4f | 0x53 =>
+        FloatModel.execute(i, f(_), a, rounding) match {
+          case None => illegal; None
+          case Some(result) =>
+            floatStatus = 3
+            floatFlags |= result.flags
+            if (result.toFloat) { writeFloat(result.value); Some(None) } else Some(Some(result.value))
+        }
       case 0x37 => Some(Some(i & 0xfffff000))
       case 0x17 => Some(Some(here + (i & 0xfffff000)))
       case 0x6f =>
@@ -222,7 +271,7 @@ class TrapModel(program: Seq[BigInt], ramBytes: Int, extensions: Extensions) {
         else {
           val address = i >>> 20
           val writes  = (funct3 & 3) == 1 || rs1 != 0
-          if (!csrs(address) || (writes && (address >>> 10) == 3)) { illegal; None }
+          if (!(csrs(address) || floatOn && address >= 1 && address <= 3) || (writes && (address >>> 10) == 3)) { illegal; None }
           else {
             val old    = readCsr(address, rd)
             val source = if ((funct3 & 4) != 0) rs1 else a

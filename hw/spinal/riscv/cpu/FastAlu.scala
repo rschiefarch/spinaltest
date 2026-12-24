@@ -120,16 +120,7 @@ class BitUnit extends Component {
 
   private val leadingZeros = new Area {
     val value = (io.op === CTZ) ? a.reversed | a
-    // Narrow down where the first one is: in the upper or in the lower half, and so on.
-    def count(bits: Bits): UInt =
-      if (bits.getWidth == 2) !bits.orR ? U(2, 2 bits) | (!bits.msb).asUInt.resize(2 bits)
-      else {
-        val half         = bits.getWidth / 2
-        val (upper, lower) = (count(bits(half, half bits)), count(bits(0, half bits)))
-        // msb set: that half is all zeros. Then add its width, which is a power of two, to the other's count.
-        upper.msb ? (lower.msb ? (U"10" @@ lower.dropHigh(1).asUInt) | (U"01" @@ lower.dropHigh(1).asUInt)) | (U"0" @@ upper)
-      }
-    val result = count(value)
+    val result = LeadingZeros(value)
   }
 
   private def population(bits: Bits): UInt =

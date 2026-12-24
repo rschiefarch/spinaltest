@@ -92,6 +92,7 @@ object WildProgram {
     blt(s4, zero, "return")
     TrapProgram.skipInstruction(asm, s5, extensions)
     csrw(0x341, s5)
+    variant.startFloat(asm, a7)
     label("return")
     mret()
 
@@ -111,6 +112,8 @@ object WildProgram {
     li(s10, 0x800)
     csrw(0x304, s8)
     csrrsi(zero, 0x300, 8)
+    variant.startFloat(asm, a7)
+    variant.initializeFloat(asm, register)
     li(counter, repeats)
     label("again")
     csrw(0x304, s8)
@@ -182,8 +185,8 @@ object WildProgram {
           add(t6, t6, a1)
           jalr(zero, t6, 16)
           arithmetic()
+          arithmetic()
         }
-        arithmetic()
         label(l)
       case 6 => // late branch with stores and device accesses behind it
         lateOffset()
@@ -270,7 +273,7 @@ object WildProgram {
       // labels of forward jumps land a few items later
       if (pendingLabels.nonEmpty && random.nextInt(2) == 0) label(pendingLabels.dequeue())
       val n = random.nextInt(mix.memory + mix.control + mix.devices + mix.arithmetic + mix.wrongPath)
-      variant.extra(asm, register)
+      variant.extra(asm, register, floatBase = base)
       if (n < mix.wrongPath) wrongPathItem()
       else if (n < mix.wrongPath + mix.memory) memoryItem()
       else if (n < mix.wrongPath + mix.memory + mix.control) controlItem()

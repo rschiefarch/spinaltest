@@ -26,6 +26,7 @@ class TrapSoc(config: SocConfig) extends Soc(config) {
 
   cpu.io.trace.simPublic()
   cpu.io.dBus.simPublic()
+  if (cpu.hasFloat) cpu.io.floatTrace.simPublic()
   if (cpu.hasRamBus) cpu.io.ramBus.simPublic()
   ram.banks.foreach(_.simPublic())
 
@@ -78,7 +79,7 @@ class TrapBench(val name: String, pipeline: Pipeline) {
     */
   private val MAX_LATE = 8
 
-  case class Stats(retired: Int, pairs: Int, interrupts: Int, traps: Map[String, Int])
+  case class Stats(retired: Int, pairs: Int, interrupts: Int, traps: Map[String, Int], floats: Int)
 
   /** Runs `program` on the chip and on the model, comparing every finished instruction and
     * every data-bus access. With `interrupts`, both lines are raised at random moments.
@@ -104,6 +105,8 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       val random     = new Random(seed * 7919 + 1)
       val busSeen    = mutable.Queue[Access]()
       var retired    = 0
+      var floats     = 0
+      val floatSeen  = mutable.Queue[(Int, Long)]()
       var pairs      = 0
       var taken      = 0
       var cycle      = 0
@@ -145,6 +148,11 @@ class TrapBench(val name: String, pipeline: Pipeline) {
           busSeen += Access(write.address.toLong, write = true, mask, kept)
         }
 
+        // Writes to one floating-point register come in order. Those to different ones may not. One can also be here just
+        // before its instruction, which leaves the pipeline a cycle later.
+        if (dut.cpu.hasFloat) for (write <- dut.cpu.io.floatTrace if write.valid.toBoolean)
+          floatSeen += write.rd.toInt -> write.value.toLong
+
         val finished = dut.cpu.io.trace.filter(_.valid.toBoolean)
         if (finished.size >= 2) pairs += 1
         for (trace <- finished if failure.isEmpty) {
@@ -169,7 +177,9 @@ class TrapBench(val name: String, pipeline: Pipeline) {
           }
           if (countdown > 1000 && trace.instruction.toLong == 0x30200073L) countdown = 1 + random.nextInt(90) // MRET
           if (failure.isEmpty) {
-            val expected = model.step()
+            val expected = try model.step() catch {
+              case e: IllegalArgumentException => fail(s"cycle $cycle, instruction $retired: the CPU did [$actual], but ${e.getMessage}"); actual
+            }
             history += f"cycle $cycle%6d  $actual"
             if (history.size > 12) history.dequeue()
             if (actual != expected)
@@ -186,6 +196,13 @@ class TrapBench(val name: String, pipeline: Pipeline) {
             else checkOneAccess()
           }
         }
+        while (failure.isEmpty && floatSeen.nonEmpty && model.floatWrites.exists(_._1 == floatSeen.head._1)) {
+          val (rd, value) = floatSeen.dequeue()
+          val (_, expected) = model.floatWrites.removeFirst(_._1 == rd).get
+          if (value != expected) fail(f"cycle $cycle: the CPU wrote $value%08x to f$rd, expected $expected%08x")
+          floats += 1
+        }
+        if (floatSeen.size > 4) fail(s"cycle $cycle: writes to floating-point registers that no instruction asked for: $floatSeen")
         if (runsAhead) {
           while (failure.isEmpty && model.accesses.nonEmpty && busSeen.nonEmpty) checkOneAccess()
           // Whatever is left over has not finished yet. A store may not be this early.
@@ -210,8 +227,10 @@ class TrapBench(val name: String, pipeline: Pipeline) {
 
       dut.clockDomain.waitSamplingWhere(failure.nonEmpty || dut.io.gpioOut.toLong == TrapProgram.DONE)
       if (failure.isEmpty) {
-        dut.clockDomain.waitSampling(12)
+        dut.clockDomain.waitSampling(if (dut.cpu.hasFloat) 100 else 12)
         if (failure.isEmpty && busSeen.nonEmpty) fail(s"the CPU did extra data-bus accesses: ${busSeen.take(4).mkString("; ")}")
+        if (failure.isEmpty && (floatSeen.nonEmpty || model.floatWrites.nonEmpty))
+          fail(s"at the end, some writes to floating-point registers do not match: $floatSeen, expected ${model.floatWrites}")
         if (failure.isEmpty && model.accesses.nonEmpty) fail(s"the CPU never did ${model.accesses.take(4).mkString("; ")}")
         for (word <- 0 until ramBytes / 4 if failure.isEmpty) {
           val expected = (0 until 4).map(lane => (model.ram(4 * word + lane) & 0xffL) << (8 * lane)).sum
@@ -222,7 +241,7 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       failure.foreach { message =>
         throw new AssertionError(s"$name, $runName: $message\n  last instructions finished:\n    " + history.mkString("\n    "))
       }
-      stats = Stats(retired, pairs, taken, model.trapCounts.toMap)
+      stats = Stats(retired, pairs, taken, model.trapCounts.toMap, floats)
     }
     stats
   }
@@ -232,7 +251,7 @@ object TrapBench {
   val cores = Seq(
     new TrapBench("5-stage", FiveStage),
     new TrapBench("7-stage", SevenStage),
-    new TrapBench("dual-issue", DualIssue),
+    new TrapBench("dual-issue", DualIssue()),
     new TrapBench("out-of-order", OutOfOrder())
   )
 
