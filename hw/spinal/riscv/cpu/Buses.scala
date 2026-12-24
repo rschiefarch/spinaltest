@@ -38,3 +38,26 @@ case class DataBus() extends Bundle with IMasterSlave {
     in(readData)
   }
 }
+
+/** A direct way to RAM for loads and stores, which never makes the processor wait.
+  *
+  * The word that contains `readAddress` arrives one cycle later, always. Reading RAM has no side effects, so a
+  * processor may do it before it knows whether it wants to. A read does not see a write of the same cycle.
+  */
+case class RamBus() extends Bundle with IMasterSlave {
+  val readAddress = UInt(32 bits) // the high bits do not matter: the processor must know that it is RAM
+  val readData    = Bits(32 bits)
+  val write       = Flow(DataWrite())
+
+  override def asMaster(): Unit = {
+    out(readAddress)
+    in(readData)
+    master(write)
+  }
+}
+
+case class DataWrite() extends Bundle {
+  val address = UInt(32 bits)
+  val data    = Bits(32 bits)
+  val mask    = Bits(4 bits)
+}

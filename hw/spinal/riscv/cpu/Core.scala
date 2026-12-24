@@ -24,9 +24,10 @@ case class CoreEvents(completedBits: Int = 2) extends Bundle {
   val mispredicted = Bool()
 }
 
-class CoreIo(fetchWords: Int, retireWidth: Int) extends Bundle {
+class CoreIo(fetchWords: Int, retireWidth: Int, hasRamBus: Boolean) extends Bundle {
   val iBus              = master(InstructionBus(fetchWords))
   val dBus              = master(DataBus())
+  val ramBus            = if (hasRamBus) master(RamBus()) else null
   val timerInterrupt    = in Bool ()
   val externalInterrupt = in Bool ()
 
@@ -40,9 +41,10 @@ class CoreIo(fetchWords: Int, retireWidth: Int) extends Bundle {
   *
   * @param fetchWords  instructions fetched at a time
   * @param retireWidth most instructions that can finish in one cycle
+  * @param hasRamBus   loads from and stores to RAM have a bus of their own, and `dBus` is only for devices
   */
-abstract class Core(val fetchWords: Int, val retireWidth: Int) extends Component {
-  val io = new CoreIo(fetchWords, retireWidth)
+abstract class Core(val fetchWords: Int, val retireWidth: Int, val hasRamBus: Boolean = false) extends Component {
+  val io = new CoreIo(fetchWords, retireWidth, hasRamBus)
 
   /** True if loads from RAM may reach the bus early, or for instructions that never finish, and
     * stores only after their instruction has finished. The tests must know what to expect.

@@ -31,8 +31,12 @@ class BusDecoder(mappings: Seq[SizeMapping]) extends Component {
   *
   * To fetch several words at once it is split into that many banks. Neighbouring words
   * are in different banks, and a load or store uses only one of them.
+  *
+  * With `hasRamBus` the processor has a direct way in, and nothing comes over the ordinary data bus. That makes three
+  * ports: fetches, loads and stores. An FPGA memory has two, so the tools make two copies: both are written, one
+  * serves the fetches and one the loads. (For the ECP5 they do that in any case.)
   */
-class OnChipRam(byteCount: Int, program: Seq[BigInt], fetchWords: Int) extends Component {
+class OnChipRam(byteCount: Int, program: Seq[BigInt], fetchWords: Int, hasRamBus: Boolean = false) extends Component {
   require(isPow2(byteCount), "RAM size must be a power of two")
   require(isPow2(fetchWords), "the number of words fetched must be a power of two")
   require(program.size * 4 <= byteCount, "the program does not fit in RAM")
@@ -40,6 +44,7 @@ class OnChipRam(byteCount: Int, program: Seq[BigInt], fetchWords: Int) extends C
   val io = new Bundle {
     val iBus = slave(InstructionBus(fetchWords))
     val dBus = slave(DataBus())
+    val direct = if (hasRamBus) slave(RamBus()) else null
   }
 
   private val wordCount = byteCount / 4
@@ -56,18 +61,30 @@ class OnChipRam(byteCount: Int, program: Seq[BigInt], fetchWords: Int) extends C
   io.iBus.instruction := Cat(banks.map(_.readSync(io.iBus.address(rowRange))))
 
   private val cmd          = io.dBus.cmd
-  private val selectedBank = if (bankBits == 0) U(0, 1 bits) else cmd.address(2, bankBits bits)
-  private val bankData     = Vec(banks.zipWithIndex.map { case (bank, b) =>
-    bank.readWriteSync(
-      address = cmd.address(rowRange),
-      data = cmd.data,
-      enable = cmd.valid && selectedBank === b,
-      write = cmd.write,
-      mask = cmd.mask
+  private def bankOf(address: UInt)   = if (bankBits == 0) U(0, 1 bits) else address(2, bankBits bits)
+  private def choose(data: Seq[Bits], address: UInt) = if (bankBits == 0) data.head else Vec(data)(RegNext(bankOf(address)))
+
+  cmd.ready := True
+  if (hasRamBus) {
+    val write = io.direct.write
+    for ((bank, b) <- banks.zipWithIndex)
+      bank.write(write.address(rowRange), write.data, enable = write.valid && bankOf(write.address) === b, mask = write.mask)
+    io.direct.readData := choose(banks.map(_.readSync(io.direct.readAddress(rowRange))), io.direct.readAddress)
+    io.dBus.readData   := 0
+  } else {
+    io.dBus.readData := choose(
+      banks.zipWithIndex.map { case (bank, b) =>
+        bank.readWriteSync(
+          address = cmd.address(rowRange),
+          data = cmd.data,
+          enable = cmd.valid && bankOf(cmd.address) === b,
+          write = cmd.write,
+          mask = cmd.mask
+        )
+      },
+      cmd.address
     )
-  })
-  cmd.ready        := True
-  io.dBus.readData := (if (bankBits == 0) bankData(0) else bankData(RegNext(selectedBank)))
+  }
 }
 
 /** 0x0 OUTPUT (read/write), 0x4 INPUT (read only). Whole-word writes. */

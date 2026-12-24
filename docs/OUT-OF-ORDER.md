@@ -83,7 +83,7 @@ The bus command may change or be withdrawn while `ready` is low.
 | Block | File | Job |
 |---|---|---|
 | `WideFetchUnit` | `WideFetchUnit.scala` | 4 aligned words per cycle, branch tables, return stack, queue |
-| `HistoryTables` | `BranchHistory.scala` | which way a branch goes, judged by the route the program took to it |
+| `HistoryTables` | `../BranchHistory.scala` | which way a branch goes, judged by the route the program took to it |
 | `Renamer` | `Renamer.scala` | register map, free list, checkpoints, committed map |
 | `ReadyTable` | `ReadyTable.scala` | which physical registers have, or are about to have, their value |
 | `PhysicalRegisterFile` | `PhysicalRegisterFile.scala` | values; reads see same-cycle writes |

@@ -61,7 +61,7 @@ warnings during simulation; they are harmless.
 | 16 | `cpu/ooo/PortQueue.scala`, `IssueQueue.scala` | Instructions that wait for their operands, and leave oldest first |
 | 17 | `cpu/ooo/ReorderBuffer.scala` | Finishing in program order, whatever order the work was done in |
 | 18 | `cpu/ooo/LoadStoreUnit.scala` | Loads that overtake stores, and are caught when that was wrong |
-| 19 | `cpu/ooo/WideFetchUnit.scala`, `BranchHistory.scala` | Guessing far ahead, and learning from the route taken |
+| 19 | `cpu/ooo/WideFetchUnit.scala`, `cpu/BranchHistory.scala` | Guessing far ahead, and learning from the route taken |
 | 20 | `cpu/ooo/OutOfOrderCpu.scala` | All of it put together |
 
 The chip is built with the dual-issue processor. For another, set `pipeline = SevenStage` or `FiveStage` in

@@ -7,7 +7,8 @@ import spinal.lib._
 case class IssueFacts() extends Bundle {
   val readsRs1, readsRs2 = Bool()
   val writesRd           = Bool() // false for x0
-  val late               = Bool() // the result is not ready before Writeback
+  val late               = Bool() // the result is not ready before Memory 2...
+  val veryLate           = Bool() // ...or before Writeback
   val isMemory           = Bool()
   val isMultiply         = Bool()
   val isBranchOrJump     = Bool()
@@ -24,6 +25,7 @@ object IssueFacts {
     facts.isMemory       := control.isLoad || control.isStore
     facts.isMultiply     := control.isMulDiv && !instruction(14)
     facts.late           := control.isLoad || control.isCsr || facts.isMultiply
+    facts.veryLate       := (control.isLoad && instruction(13 downto 12) =/= 2) || facts.isMultiply
     facts.isBranchOrJump := control.isBranch || control.isJal || control.isJalr
     facts.alwaysAlone    := control.illegal || control.isCsr || control.isEcall || control.isEbreak ||
       control.isMret || isDivide
@@ -41,6 +43,11 @@ object IssueFacts {
   *
   * Choosing which instructions may go is slow, so it has a stage of its own, Issue, which
   * works on instructions that are already decoded. A wrong branch guess costs five cycles.
+  *
+  * A load reads RAM straight from Execute, before anyone knows whether it is allowed, or whether the address is RAM at
+  * all: reading does no harm. So the word arrives in Memory 1, and an instruction that needs it
+  * waits one cycle. Picking a byte or halfword out of it takes Memory 2, and one cycle more. Stores happen in Memory 1,
+  * when nothing can cancel them any more. So do accesses to devices, which stay there for two cycles or more.
   *
   * And from Execute on, each stage holds a group of one or two neighbouring instructions,
   * in two lanes:
@@ -63,8 +70,10 @@ object IssueFacts {
   * lane 1, lane 0 still finishes. In the same way, a branch in lane 0 cancels lane 1 if the
   * guess was wrong, because then its partner came from the wrong place.
   */
-class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnStackDepth: Int = 8)
-    extends Core(fetchWords = 2, retireWidth = 2) {
+class DualIssueCpu(
+    resetVector: BigInt = 0, predictorEntries: Int = 32, returnStackDepth: Int = 8, historyEntries: Int = 256,
+    ramBytes: Int = 16 * 1024
+) extends Core(fetchWords = 2, retireWidth = 2, hasRamBus = true) {
 
   private val LANES = 0 until 2
 
@@ -104,7 +113,8 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
     val guessedNext = UInt(32 bits)
     val control     = Control()
     val writesRd    = Bool() // already false for x0
-    val late        = Bool() // the result is not ready before Writeback
+    val late        = Bool() // the result is not ready before Memory 2...
+    val veryLate    = Bool() // ...or before Writeback
     val a, b        = Bits(32 bits) // what the ALU works on
     val rs2         = Bits(32 bits) // for stores, branches and multiplication. For JALR it holds rs1.
     val planA, planB, planRs2 = ForwardPlan()
@@ -128,7 +138,8 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
     class Lane extends Area {
       val pc               = Reg(UInt(32 bits))
       val instruction      = Reg(Bits(32 bits))
-      val writesRd, late   = Reg(Bool())
+      val writesRd         = Reg(Bool())
+      val veryLate         = Reg(Bool())
       val isLoad, isStore  = Reg(Bool())
       val isMultiply       = Reg(Bool())
       val misalignedAccess = Reg(Bool())
@@ -139,6 +150,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
 
     // Units that the lanes share. A pair never contains two instructions for the same one.
     val memoryInLane1    = Reg(Bool())
+    val usesDevice       = Reg(Bool()) // a load or store of an address outside RAM
     val memoryFunct3     = Reg(Bits(3 bits))
     val storeData        = Reg(Bits(32 bits))
     val factorA, factorB = Reg(SInt(33 bits))
@@ -148,6 +160,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
     // Fetch went on to the instruction after lane 1.
     val branchInLane0    = Reg(Bool())
     val isBranchOrJump   = Reg(Bool())
+    val isConditional    = Reg(Bool())
     val isCall, isReturn = Reg(Bool())
     val branchPc         = Reg(UInt(32 bits))
     val taken            = Reg(Bool())
@@ -176,11 +189,12 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
       val instruction        = Reg(Bits(32 bits))
       val writesRd           = Reg(Bool())
       val isLoad, isMultiply = Reg(Bool())
-      val result             = Reg(Bits(32 bits))
+      val result             = Reg(Bits(32 bits)) // for a load, the whole word
       def rd: UInt           = instruction(11 downto 7).asUInt
     }
     val lanes = Seq.fill(2)(new Lane)
 
+    val loadedWord   = Reg(Bits(32 bits))
     val byteOffset   = Reg(UInt(2 bits))
     val memoryFunct3 = Reg(Bits(3 bits))
     val product      = Reg(SInt(66 bits))
@@ -221,10 +235,10 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
   }
 
   // ------------------------------------------------------------------
-  // Memory 2: load data arrives. This stage never has to wait.
+  // Memory 2: pick the right bytes out of a loaded word. This stage never has to wait.
   // ------------------------------------------------------------------
   val memory2Logic = new Area {
-    val loaded     = LoadAlignment(io.dBus.readData, memory2.byteOffset, memory2.memoryFunct3)
+    val loaded     = LoadAlignment(memory2.loadedWord, memory2.byteOffset, memory2.memoryFunct3)
     val multiplied = memory2.multiplyLow ? memory2.product(31 downto 0).asBits | memory2.product(63 downto 32).asBits
 
     for (l <- LANES) {
@@ -257,17 +271,48 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
     val trapBeforeGroup  = memory1.interrupted || trapInLane0
     val trap             = trapBeforeGroup || (trapInLane1 && !cancelLane1)
 
-    // ---- Data bus ----
-    val address = (memory1.memoryInLane1 ? younger.result | older.result).asUInt
-    io.dBus.cmd.valid :=
+    // ---- Loads and stores ----
+    val address  = (memory1.memoryInLane1 ? younger.result | older.result).asUInt
+    val isStore  = memory1.memoryInLane1 ? younger.isStore | older.isStore
+    val happens  = // nothing cancels it
       (memory1.valid(0) && (older.isLoad || older.isStore) && !trapBeforeGroup) ||
         (memory1.valid(1) && (younger.isLoad || younger.isStore) && !trapBeforeGroup && !trapInLane1 && !cancelLane1)
-    io.dBus.cmd.address := address
-    io.dBus.cmd.write   := memory1.memoryInLane1 ? younger.isStore | older.isStore
-    io.dBus.cmd.data    := StoreAlignment.data(memory1.storeData, memory1.memoryFunct3)
-    io.dBus.cmd.mask    := StoreAlignment.mask(address(1 downto 0), memory1.memoryFunct3)
 
-    val stall     = io.dBus.cmd.valid && !io.dBus.cmd.ready
+    val toStore  = DataWrite()
+    toStore.address := address
+    toStore.data    := StoreAlignment.data(memory1.storeData, memory1.memoryFunct3)
+    toStore.mask    := StoreAlignment.mask(address(1 downto 0), memory1.memoryFunct3)
+
+    // A device takes at least two cycles: one to accept the command, and one to answer. Whether to wait
+    // must be known early, because the whole pipeline waits. So it depends on registers only.
+    val device = new Area {
+      val finished = RegInit(False)
+      val waits    = memory1.valid(1) && memory1.usesDevice && !finished
+      val cmd      = io.dBus.cmd
+      cmd.valid   := waits && happens
+      cmd.address := address
+      cmd.write   := isStore
+      cmd.data    := toStore.data
+      cmd.mask    := toStore.mask
+      finished    := waits && (cmd.ready || !happens)
+    }
+
+    val ram = new Area {
+      val write = io.ramBus.write
+      write.valid   := happens && isStore && !memory1.usesDevice
+      write.payload := toStore
+
+      // A load has read RAM in the previous cycle. A store that was here then came too late for that, so add its bytes.
+      val lastWrite = RegNext(write.payload)
+      val sameWord  = RegNext(write.valid, init = False) && lastWrite.address(31 downto 2) === address(31 downto 2)
+      val loaded    = Vec((0 until 4).map { byte =>
+        val from = Seq(lastWrite.data, io.ramBus.readData).map(_.subdivideIn(8 bits)(byte))
+        (sameWord && lastWrite.mask(byte)) ? from(0) | from(1)
+      }).asBits
+    }
+    val loadedWord = memory1.usesDevice ? io.dBus.readData | ram.loaded
+
+    val stall     = device.waits
     val fire      = memory1.valid(1) && !stall
     val completes = Vec(
       fire && memory1.valid(0) && !trapBeforeGroup,
@@ -336,8 +381,9 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
       to.writesRd      := from.writesRd
       to.isLoad        := from.isLoad
       to.isMultiply    := from.isMultiply
-      to.result        := from.result
+      to.result        := from.isLoad ? loadedWord | from.result
     }
+    memory2.loadedWord := loadedWord
     when(memory1.isCsr) { memory2.lanes(1).result := csr.io.readData }
     memory2.byteOffset   := address(1 downto 0)
     memory2.memoryFunct3 := memory1.memoryFunct3
@@ -405,6 +451,16 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
     val branchInLane0 = older.valid && (older.control.isBranch || older.isJump)
     def pick[T <: Data](lane: UInt, value: Lane => T): T = lane.asBool ? value(younger) | value(older)
 
+    // ---- Read RAM, in case this is a load from there ----
+    // Only the offset of a load can come from the instruction, so `b` needs no forwarding.
+    val access = new Area {
+      val base        = pick(memoryLane, _.a)
+      val offset      = pick(memoryLane, _.in.b)
+      val address     = base.asUInt + offset.asUInt
+      io.ramBus.readAddress := address
+      val isRam       = SumIsBelow(base, offset, log2Up(ramBytes))
+    }
+
     // ---- Branch unit ----
     val branch = new Area {
       private def ofBranch[T <: Data](value: Lane => T): T = branchInLane0 ? value(older) | value(younger)
@@ -454,7 +510,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
         to.pc               := from.in.pc
         to.instruction      := from.in.instruction
         to.writesRd         := from.in.writesRd
-        to.late             := from.in.late
+        to.veryLate         := from.in.veryLate
         to.isLoad           := from.control.isLoad
         to.isStore          := from.control.isStore
         to.isMultiply       := from.in.isMultiply
@@ -464,6 +520,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
       when(younger.in.isDivide) { memory1.lanes(1).result := divider.io.rsp.payload }
 
       memory1.memoryInLane1 := memoryLane.asBool
+      memory1.usesDevice    := pick(memoryLane, _.in.isMemory) && !access.isRam
       memory1.memoryFunct3  := pick(memoryLane, _.in.funct3)
       memory1.storeData     := pick(memoryLane, _.rs2)
 
@@ -476,6 +533,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
 
       memory1.branchInLane0  := branchInLane0
       memory1.isBranchOrJump := branch.control.isBranch || branch.isJump
+      memory1.isConditional  := branch.control.isBranch
       memory1.isCall         := branch.isJump && Link.isLink(branch.rd)
       memory1.isReturn       := branch.control.isJalr && Link.isLink(branch.rs1Index) && branch.rs1Index =/= branch.rd
       memory1.branchPc       := branch.pc
@@ -539,7 +597,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
         plan.fromDecode := !inExecute.orR && !inMemory1.orR && !inMemory2.orR
 
         val mustWait = LANES.map(l => inExecute(l) && execute.lanes(l).late).reduce(_ || _) ||
-          (!inExecute.orR && LANES.map(l => inMemory1(l) && memory1.lanes(l).late).reduce(_ || _))
+          (!inExecute.orR && LANES.map(l => inMemory1(l) && memory1.lanes(l).veryLate).reduce(_ || _))
 
         registers.io.index(readPort) := index
         val value = registers.io.value(readPort)
@@ -556,6 +614,7 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
       issued.control     := control
       issued.writesRd    := facts.writesRd
       issued.late        := facts.late
+      issued.veryLate    := facts.veryLate
       issued.a           := rs1.value
       issued.planA       := rs1.plan
       when(control.operandA =/= OperandA.RS1) {
@@ -621,10 +680,14 @@ class DualIssueCpu(resetVector: BigInt = 0, predictorEntries: Int = 32, returnSt
   // ------------------------------------------------------------------
   // Decode: keep the two waiting places filled from the queue.
   // ------------------------------------------------------------------
-  val fetchUnit = new FetchUnit(resetVector, predictorEntries, returnStackDepth)
+  val fetchUnit = new FetchUnit(resetVector, predictorEntries, returnStackDepth, historyEntries)
   io.iBus <> fetchUnit.io.iBus
   fetchUnit.io.redirect << memory1Logic.redirect
   fetchUnit.io.outcome << memory1Logic.outcome
+  if (historyEntries > 0) {
+    fetchUnit.io.outcomeIsConditional := memory1.isConditional
+    fetchUnit.io.outcomeWasWrong      := memory1Logic.mispredicted
+  }
 
   val decodeLogic = new Area {
     val decoded = Vec(fetchUnit.io.heads.map { head =>

@@ -26,6 +26,7 @@ class TrapSoc(config: SocConfig) extends Soc(config) {
 
   cpu.io.trace.simPublic()
   cpu.io.dBus.simPublic()
+  if (cpu.hasRamBus) cpu.io.ramBus.simPublic()
   ram.banks.foreach(_.simPublic())
 
   def loadWord(index: Int, value: BigInt): Unit =
@@ -116,7 +117,9 @@ class TrapBench(val name: String, pipeline: Pipeline) {
       // Such a core may load from RAM early, twice or for nothing: the values it finishes with
       // are what counts. Stores and device accesses must still be exact, but stores come later.
       val runsAhead = dut.cpu.memoryRunsAhead
-      def isChecked(access: Access) = !runsAhead || access.write || access.address >= ramBytes
+      // And one that reads RAM directly does not show those loads on the data bus.
+      val hidesLoads = runsAhead || dut.cpu.hasRamBus
+      def isChecked(access: Access) = !hidesLoads || access.write || access.address >= ramBytes
       def checkOneAccess(): Unit = {
         val expected = model.accesses.dequeue()
         val seen     = busSeen.dequeue()
@@ -133,6 +136,12 @@ class TrapBench(val name: String, pipeline: Pipeline) {
           val kept  = (0 until 4).filter(b => (mask & (1 << b)) != 0).map(b => data & (0xffL << (8 * b))).sum
           val access = if (write) Access(cmd.address.toLong, write = true, mask, kept) else Access(cmd.address.toLong, write = false, 0, 0)
           if (isChecked(access)) busSeen += access
+        }
+        if (dut.cpu.hasRamBus && dut.cpu.io.ramBus.write.valid.toBoolean) {
+          val write = dut.cpu.io.ramBus.write.payload
+          val mask  = write.mask.toInt
+          val kept  = (0 until 4).filter(b => (mask & (1 << b)) != 0).map(b => write.data.toLong & (0xffL << (8 * b))).sum
+          busSeen += Access(write.address.toLong, write = true, mask, kept)
         }
 
         val finished = dut.cpu.io.trace.filter(_.valid.toBoolean)
@@ -170,8 +179,8 @@ class TrapBench(val name: String, pipeline: Pipeline) {
             late = if (waiting) late + 1 else 0
             if (late > MAX_LATE) fail(s"cycle $cycle: an enabled interrupt is still waiting after $late instructions")
           }
-          if (runsAhead) model.accesses.dequeueAll(!isChecked(_))
-          else while (failure.isEmpty && model.accesses.nonEmpty) {
+          model.accesses.dequeueAll(!isChecked(_))
+          if (!runsAhead) while (failure.isEmpty && model.accesses.nonEmpty) {
             if (busSeen.isEmpty) fail(s"cycle $cycle: the CPU never did [${model.accesses.head}] (instruction at ${actual.pc.toHexString})")
             else checkOneAccess()
           }
