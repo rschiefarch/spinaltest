@@ -16,6 +16,14 @@ object BackEndBench {
       .workspaceName(name.replaceAll("\\W+", "_"))
       .compile(block)
 
+  /** The model of [[riscv.cpu.ooo.Room]]: worked out one cycle ahead, without the places that become free meanwhile. */
+  class RoomModel(places: Int, most: Int) {
+    private var room = false
+    def now: Boolean = room
+    /** At the end of a cycle: how many places were taken at its start, and how many entered? */
+    def next(used: Int, entered: Int): Unit = room = used + entered + most <= places
+  }
+
   /** A recovery, as the tests see it. Ages are plain numbers here, that never wrap; only the hardware sees tags. */
   case class Recovery(everything: Boolean, age: Long) {
     def kills(candidate: Long): Boolean = everything || candidate > age

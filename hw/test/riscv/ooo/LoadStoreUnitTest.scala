@@ -254,7 +254,7 @@ class LoadStoreDirectedTest extends AnyFunSuite {
     d.dut.io.commitStores #= 1
     d.step()
     d.recoverEverything()
-    d.step(2)
+    d.step(3)
     assert(d.unitIo.canAccept.toBoolean && !d.unitIo.storesDrained.toBoolean)
 
     // Their entries are used again at once, and a new load still finds the old stores.

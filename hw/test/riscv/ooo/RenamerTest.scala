@@ -60,6 +60,12 @@ class RenamerTest extends BlockTest {
     var recoveredLastCycle = false
     var recoveredSinceFire = false
 
+    val registerRoom   = new BackEndBench.RoomModel(free, most = 4)
+    val checkpointRoom = new BackEndBench.RoomModel(c.checkpoints, most = 1)
+    // One cycle has gone by since the reset.
+    registerRoom.next(0, 0)
+    checkpointRoom.next(0, 0)
+
     for (_ <- 0 until cycles) {
       clock.next()
       rest()
@@ -68,8 +74,11 @@ class RenamerTest extends BlockTest {
       // What could happen in this cycle is decided by what was in flight at its start.
       val liveCheckpoints = inFlight.flatMap(_.checkpoint).toSet
       assert(freeRegisters.size + inFlight.count(_.writesRd) == free, "the model itself lost a register")
-      val registersFit    = freeRegisters.size >= 4
-      val checkpointsFit  = liveCheckpoints.size < c.checkpoints
+      val registersFit    = registerRoom.now
+      val checkpointsFit  = checkpointRoom.now
+      val registersUsed   = free - freeRegisters.size
+      assert(!registersFit || freeRegisters.size >= 4)
+      assert(!checkpointsFit || liveCheckpoints.size < c.checkpoints)
       if (!registersFit) noRegisters += 1
       if (!checkpointsFit) noCheckpoints += 1
       assert(dut.io.canAccept.toBoolean == (registersFit && checkpointsFit),
@@ -117,6 +126,8 @@ class RenamerTest extends BlockTest {
       val fires = !recovers && registersFit && checkpointsFit && random.chance(mood.fire)
       dut.io.fire #= fires
       clock.settle()
+      registerRoom.next(registersUsed, if (fires) requests.take(groupSize).count(_._4) else 0)
+      checkpointRoom.next(liveCheckpoints.size, if (fires && branchSlot >= 0 && branchSlot < groupSize) 1 else 0)
 
       if (fires) {
         val fresh = mutable.Set[Int]()

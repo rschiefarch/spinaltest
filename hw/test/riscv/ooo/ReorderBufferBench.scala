@@ -37,7 +37,8 @@ class ReorderBufferHarness(c: OooConfig, completionPorts: Int) extends Component
   rob.io.recover           := rob.io.flush.valid ? rob.io.flush | io.branchRecover
 
   val registers = Mem(Bits(32 bits), c.physicalRegisters)
-  rob.io.csrOperand := registers.readAsync(rob.io.csrSource)
+  // The read port is borrowed, so at any other moment it reads something else.
+  rob.io.csrOperand := rob.io.csrReads ? registers.readAsync(rob.io.csrSource) | B"xDEADBEEF"
 
   registers.simPublic()
   rob.io.simPublic()
@@ -179,6 +180,10 @@ class ReorderBufferBench(robEntries: Int) {
     var complete  = instr.startsComplete
     var violated  = false
     var permitted = false // a device load that was told to go
+
+    // What Commit knows of it. It looks one cycle ahead, so this is how things were at the start of the cycle before.
+    var seen, seenComplete, seenViolated = false
+    def look(): Unit = { seen = true; seenComplete = complete; seenViolated = violated }
   }
 
   case class Flush(pc: Long, stackPointer: Int)
@@ -214,11 +219,14 @@ class ReorderBufferBench(robEntries: Int) {
     private var go                        = false // the permission as it was in the previous cycle
     private var goExpected                = false
     private var headWait                  = 0
+    private var csrDue: Option[(Int, Long)] = None // a result that is written one cycle after its instruction finished
+    private val room                      = new RoomModel(robEntries, c.width)
+    room.next(0, 0) // one cycle has gone by since the reset
 
     def tagOf(age: Long): Int            = Math.floorMod(age, 2L * robEntries).toInt
     def headAge: Long                    = nextAge - live.size
     def recoveryNow: Option[Recovery]    = if (flush.nonEmpty) Some(Recovery(everything = true, 0)) else branchRecovery
-    def canAllocate: Boolean             = live.size <= robEntries - c.width && recoveryNow.isEmpty
+    def canAllocate: Boolean             = room.now && recoveryNow.isEmpty
     def isLive(l: Live): Boolean         = live.contains(l)
     def permissionGiven: Boolean         = go
 
@@ -289,7 +297,8 @@ class ReorderBufferBench(robEntries: Int) {
     private def checkState(): Unit = {
       assert(rob.head.toInt == tagOf(headAge), s"cycle $time: head")
       assert(rob.empty.toBoolean == live.isEmpty, s"cycle $time: empty")
-      assert(rob.canAccept.toBoolean == (live.size <= robEntries - c.width), s"cycle $time: canAccept with ${live.size} instructions")
+      assert(!room.now || live.size <= robEntries - c.width)
+      assert(rob.canAccept.toBoolean == room.now, s"cycle $time: canAccept with ${live.size} instructions")
       for (s <- 0 until c.width) assert(rob.tags(s).toInt == tagOf(nextAge + s), s"cycle $time: tag for slot $s")
 
       assert(rob.flush.valid.toBoolean == flush.nonEmpty, s"cycle $time: flush; expected $flush")
@@ -313,16 +322,16 @@ class ReorderBufferBench(robEntries: Int) {
     }
 
     private def checkCommit(recovery: Option[Recovery]): Outcome = {
-      val head        = live.headOption.filter(l => !recovery.exists(_.kills(l.age)))
+      val head        = live.headOption.filter(l => l.seen && !recovery.exists(_.kills(l.age)))
       val interrupted = head.nonEmpty && noticed.nonEmpty && !go
       val acts        = head.filter(_ => !interrupted)
-      val trapped     = acts.exists(l => l.complete && l.instr.exception.nonEmpty)
-      val refetched   = acts.exists(_.violated)
+      val trapped     = acts.exists(l => l.seenComplete && l.instr.exception.nonEmpty)
+      val refetched   = acts.exists(_.seenViolated)
       val actual      = (0 until c.width).filter(s => rob.commit(s).valid.toBoolean)
 
       val expected: Seq[Live] =
         if (acts.isEmpty || trapped || refetched) Nil
-        else if (acts.exists(l => l.complete && l.instr.isSerial)) {
+        else if (acts.exists(l => l.seenComplete && l.instr.isSerial)) {
           // How long this takes is left to the hardware, within reason.
           if (actual.nonEmpty) {
             assert(pendingStores == 0, s"cycle $time: ${acts.get.instr} did not wait for the stores")
@@ -335,7 +344,8 @@ class ReorderBufferBench(robEntries: Int) {
           }
         } else {
           val group = live.take(c.width).takeWhile(l =>
-            l.complete && !l.violated && l.instr.exception.isEmpty && !l.instr.isSerial && !recovery.exists(_.kills(l.age)))
+            l.seenComplete && !l.seenViolated && l.instr.exception.isEmpty && !l.instr.isSerial)
+          assert(!group.exists(l => recovery.exists(_.kills(l.age))), "the bench let something finish behind a wrong branch")
           val end = group.indexWhere(_.instr.refetchAfter)
           if (end < 0) group else group.take(end + 1)
         }
@@ -347,21 +357,20 @@ class ReorderBufferBench(robEntries: Int) {
         assert(
           (commit.writesRd.toBoolean, commit.rd.toInt, commit.physical.toInt, commit.previous.toInt, commit.usesCheckpoint.toBoolean) ==
             (i.writesRd, i.rd, i.physical, i.previous, i.usesCheckpoint), s"cycle $time, slot $s: commit of $i")
-        assert((trace.pc.toLong, trace.instruction.toLong, trace.writesRd.toBoolean, trace.rd.toInt, trace.physical.toInt) ==
-          (i.pc, i.word, i.writesRd, i.rd, i.physical), s"cycle $time, slot $s: trace of $i")
+        assert((trace.pc.toLong, trace.instruction.toLong, trace.writesRd.toBoolean, trace.rd.toInt, trace.physical.toInt, trace.isCsr.toBoolean) ==
+          (i.pc, i.word, i.writesRd, i.rd, i.physical, i.isCsr), s"cycle $time, slot $s: trace of $i")
       }
       for (s <- 0 until c.width) assert(rob.trace(s).valid.toBoolean == expected.indices.contains(s), s"cycle $time, slot $s: trace")
       assert(rob.commitLoads.toInt == expected.count(_.instr.isLoad), s"cycle $time: loads")
       assert(rob.commitStores.toInt == expected.count(_.instr.isStore), s"cycle $time: stores")
 
       val csrRead = expected.find(_.instr.isCsr).map(l => csrs.read(l.instr.csrAddress, timer, external))
-      val writes  = expected.exists(l => l.instr.isCsr && l.instr.writesRd)
-      assert(rob.csrResult.valid.toBoolean == writes, s"cycle $time: csrResult")
-      if (writes) {
-        assert(rob.csrResult.register.toInt == expected.head.instr.physical)
-        assert(rob.csrResult.value.toLong == csrRead.get, 
-          f"cycle $time: CSR ${expected.head.instr.csrAddress}%x reads ${rob.csrResult.value.toLong}%x instead of ${csrRead.get}%x")
-      }
+      for (value <- csrRead) assert(rob.trace(0).csrValue.toLong == value,
+        f"cycle $time: CSR ${expected.head.instr.csrAddress}%x reads ${rob.trace(0).csrValue.toLong}%x instead of $value%x")
+      assert(rob.csrResult.valid.toBoolean == csrDue.nonEmpty, s"cycle $time: csrResult")
+      for ((physical, value) <- csrDue)
+        assert((rob.csrResult.register.toInt, rob.csrResult.value.toLong) == (physical, value), s"cycle $time: csrResult")
+      csrDue = expected.find(l => l.instr.isCsr && l.instr.writesRd).map(l => (l.instr.physical, csrRead.get))
 
       val next =
         if (interrupted) Some(Flush(csrs.mtvec, head.get.instr.stackPointer))
@@ -381,10 +390,10 @@ class ReorderBufferBench(robEntries: Int) {
       noteCoverage(outcome, recovery, complete, violation)
 
       // ---- Interrupts and permission: decided now, seen in the next cycle ----
-      val acts = live.headOption.filter(l => recovery.forall(!_.kills(l.age)) && !outcome.interrupted)
+      val acts = live.headOption.filter(l => l.seen && recovery.forall(!_.kills(l.age)) && !outcome.interrupted)
       goExpected =
         if (finished.nonEmpty) false
-        else go || acts.exists(l => deviceLoad.contains(l) && !l.violated)
+        else go || acts.exists(l => deviceLoad.contains(l) && !l.seenViolated)
       noticed = csrs.interrupt(timer, external)
       csrs.decideNext(csrs.waiting(timer, external).nonEmpty, progress = finished.nonEmpty || outcome.interrupted || outcome.trapped,
         mret = finished.exists(_.instr.isMret))
@@ -398,6 +407,8 @@ class ReorderBufferBench(robEntries: Int) {
       csrs.advance(finished.size, csrWrite)
 
       // ---- What is in the buffer ----
+      room.next(live.size, allocate.size)
+      live.foreach(_.look())
       complete.foreach(_.complete = true)
       violation.foreach(_.violated = true)
       pendingStores += finished.count(_.instr.isStore)
@@ -424,18 +435,17 @@ class ReorderBufferBench(robEntries: Int) {
       val finished = outcome.finished
       note(s"finished ${finished.size}")
       val stoppedBy = live.lift(finished.size)
-      if (finished.nonEmpty && finished.size < c.width) for (l <- stoppedBy if l.complete) {
+      if (finished.nonEmpty && finished.size < c.width) for (l <- stoppedBy if l.seenComplete) {
         val here = s"in slot ${finished.size}"
         noteIf(l.instr.exception.nonEmpty, s"exception $here")
-        noteIf(l.violated, s"violation $here")
+        noteIf(l.seenViolated, s"violation $here")
         noteIf(l.instr.isSerial, s"serial $here")
       }
       noteIf(outcome.trapped, "exception in slot 0")
       noteIf(outcome.flush.nonEmpty && finished.lastOption.exists(l => l.instr.refetchAfter && !l.instr.isSerial), s"refetchAfter in slot ${finished.size - 1}")
       for (r <- branchRecovery if flush.isEmpty) {
         noteIf(finished.nonEmpty, "finished during a branch recovery")
-        noteIf(finished.nonEmpty && finished.size < c.width && stoppedBy.exists(l => r.kills(l.age) && l.complete),
-          "complete but killed, right behind the branch")
+        noteIf(live.exists(l => l.age == r.age + 1 && l.complete), "complete but killed, right behind the branch")
         noteIf(complete.exists(l => r.kills(l.age) && l.instr.exception.nonEmpty), "killed exception reported during the recovery")
       }
       noteIf(flush.nonEmpty && branchRecovery.nonEmpty, "flush and branch recovery together")

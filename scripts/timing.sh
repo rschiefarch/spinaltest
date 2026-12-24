@@ -6,7 +6,8 @@
 #   sbt "runMain riscv.GenerateTimingVariants" && scripts/timing.sh
 #
 # To build only some versions, name them: scripts/timing.sh seven-stage
-# For a larger ECP5: DEVICE=85k scripts/timing.sh small-out-of-order
+# For a larger ECP5: DEVICE=85k ROUTE=no scripts/timing.sh medium-out-of-order
+# (that one is too full to wire, so its clock is only the estimate after placement)
 # Needs yosys and nextpnr-ecp5. Logs, with the slowest paths, stay in build/timing.
 set -euo pipefail
 cd "$(dirname "$0")/../build/timing"
@@ -20,7 +21,7 @@ synthesise() {
 
 place() {
   nextpnr-ecp5 "--${DEVICE:-25k}" --package CABGA381 --speed 6 --json "$1/soc.json" --lpf-allow-unconstrained \
-    --freq 100 --timing-allow-fail --seed "$2" --report "$1/report$2.json" >"$1/nextpnr$2.log" 2>&1
+    --freq 100 --timing-allow-fail $([ "${ROUTE:-yes}" = yes ] || echo --no-route) --seed "$2" --report "$1/report$2.json" >"$1/nextpnr$2.log" 2>&1
 }
 
 # `wait` alone would hide failures, so wait for each job by its id.

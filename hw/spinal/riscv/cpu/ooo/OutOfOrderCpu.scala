@@ -56,10 +56,9 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
 
   private val SLOTS         = 0 until OooConfig.WIDTH
   private val INTEGER_PORTS = OooConfig.WIDTH
-  // Ports choose in order. Because the last one chooses last, arithmetic only takes the branch
-  // unit's port when all the others are busy.
   private val BRANCH_PORT   = INTEGER_PORTS - 1
-  private val WAKEUPS       = INTEGER_PORTS + 2 // plus long results and loads
+  private val LONG_READ     = 2 * INTEGER_PORTS // the first of the long port's two register reads
+  private val WAKEUPS       = INTEGER_PORTS + 1 // each integer port, one of them also for long results; and loads
 
   // ------------------------------------------------------------------
   // The blocks
@@ -67,11 +66,14 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
   val fetchUnit    = new WideFetchUnit(resetVector, config)
   val renamer      = new Renamer(config)
   val readyTable   = new ReadyTable(config, WAKEUPS)
-  val integerQueue = new IssueQueue(config, IntegerOp(config), integerQueueEntries, INTEGER_PORTS, WAKEUPS)
+  val portQueues   = Seq.fill(INTEGER_PORTS)(
+    new PortQueue(config, IntegerOp(config), integerQueueEntries / INTEGER_PORTS, WAKEUPS))
   val longQueue    = new IssueQueue(config, LongOp(config), longQueueEntries, 1, WAKEUPS)
-  val memoryQueue  = new IssueQueue(config, MemoryOp(config), memoryQueueEntries, 1, WAKEUPS)
-  // Two reads per issue port, one for Commit (CSR instructions), and four for the trace.
-  val registers    = new PhysicalRegisterFile(config, 2 * (INTEGER_PORTS + 2) + 1 + OooConfig.WIDTH, INTEGER_PORTS + 3)
+  val memoryQueue  = new IssueQueue(config, NoData(), memoryQueueEntries, 1, WAKEUPS)
+  val memoryOps    = new PayloadStore(config, MemoryOp(config)) // what the instructions in memoryQueue carry
+  // Two reads per issue port, and four for the trace, which disappear in hardware. CSR instructions have no ports of
+  // their own, and neither have the results of the long unit.
+  val registers    = new PhysicalRegisterFile(config, 2 * (INTEGER_PORTS + 2) + OooConfig.WIDTH, INTEGER_PORTS + 1)
   val longUnit     = new LongLatencyUnit(config)
   val loadStore    = new LoadStoreUnit(config)
   val rob          = new ReorderBuffer(config, completionPorts = INTEGER_PORTS + 4)
@@ -85,8 +87,8 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
   val recover = CombInit(wrongGuess)
   when(rob.io.flush.valid) { recover := rob.io.flush } // everything, so it includes the other
 
-  for (input <- Seq(fetchUnit.io.recover, renamer.io.recover, readyTable.io.recover, integerQueue.io.recover,
-      longQueue.io.recover, memoryQueue.io.recover, longUnit.io.recover, loadStore.io.recover, rob.io.recover))
+  for (input <- Seq(fetchUnit.io.recover, renamer.io.recover, readyTable.io.recover,
+      longQueue.io.recover, memoryQueue.io.recover, longUnit.io.recover, loadStore.io.recover, rob.io.recover) ++ portQueues.map(_.io.recover))
     input := recover
 
   // ------------------------------------------------------------------
@@ -134,7 +136,8 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
       d.control    := control
       d.csrIsWrite := csrIsWrite
       d.writesRd   := control.writesRd && !illegal && instruction(11 downto 7) =/= 0
-      d.isTransfer := !illegal && (control.isBranch || control.isJal || control.isJalr)
+      d.isTransfer := head.payload.isTransfer
+      assert(!head.valid || d.isTransfer === (!illegal && (control.isBranch || control.isJal || control.isJalr)), "not a transfer")
       d.toMemory   := !illegal && (control.isLoad || control.isStore)
       d.toLong     := d.writesRd && control.isMulDiv
       // Without a result there is nothing to calculate: NOP, FENCE, WFI, and anything that writes x0.
@@ -159,19 +162,15 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
   }
 
   // ------------------------------------------------------------------
-  // Rename and Dispatch: the whole group moves on, or none of it does
+  // Rename: the whole group moves on, or none of it does
   // ------------------------------------------------------------------
-  val dispatch = new Area {
-    def count(wants: Decoded => Bool): UInt = CountOne(SLOTS.map(i => group.valid(i) && wants(group.slots(i))))
+  val dispatchFire = Bool()
 
-    val fire = group.valid(0) && !recover.valid &&
-      renamer.io.canAccept && rob.io.canAccept && loadStore.io.canAccept &&
-      integerQueue.io.free >= count(_.toInteger) &&
-      longQueue.io.free >= count(_.toLong) &&
-      memoryQueue.io.free >= count(_.toMemory)
+  val rename = new Area {
+    val moves = Bool() // the group goes to the next stage
 
     // ---- Take in the next group ----
-    val takesNext = fire || !group.valid(0)
+    val takesNext = moves || !group.valid(0)
     fetchUnit.io.popCount := 0
     when(takesNext) {
       group.valid           := decode.joins
@@ -183,33 +182,103 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
       fetchUnit.io.popCount := 0
     }
 
-    // ---- Shared by the whole group ----
-    renamer.io.fire   := fire
-    rob.io.fire       := fire
-    loadStore.io.fire := fire
-
+    renamer.io.fire := moves
     for (i <- SLOTS) {
-      val valid       = group.valid(i)
-      val d           = group.slots(i)
-      val fetched     = d.fetched
-      val instruction = fetched.instruction
-      val control     = d.control
-      val renamed     = renamer.io.result(i)
-      val tag         = rob.io.tags(i)
-
-      renamer.io.request(i).valid           := valid
+      val d = group.slots(i)
+      renamer.io.request(i).valid           := group.valid(i)
       renamer.io.request(i).rs1             := d.rs1
       renamer.io.request(i).rs2             := d.rs2
       renamer.io.request(i).rd              := d.rd
       renamer.io.request(i).writesRd        := d.writesRd
       renamer.io.request(i).needsCheckpoint := d.isTransfer
+    }
+
+    // With a queue per port, each takes one instruction of a group: four in a row go to four different ones.
+    // Only one of them can do branches, so a branch swaps places with whoever was to go there.
+    val steering = new Area {
+      val wants    = Vec(SLOTS.map(i => group.valid(i) && group.slots(i).toInteger))
+      val transfer = Vec(SLOTS.map(i => group.valid(i) && group.slots(i).isTransfer))
+      val turn     = Reg(UInt(2 bits)) init 0
+      val inTurn   = Vec(SLOTS.map(i => turn + CountOne(wants.take(i)).resize(2 bits)))
+      val swapped  = MuxOH(transfer, inTurn) // where the branch would have gone
+      val port     = Vec(SLOTS.map { i =>
+        transfer(i) ? U(BRANCH_PORT, 2 bits) | ((transfer.orR && inTurn(i) === BRANCH_PORT) ? swapped | inTurn(i))
+      })
+      when(moves) { turn := turn + CountOne(wants).resize(2 bits) }
+      /** goesTo(q)(i): the instruction in slot i goes to queue q. */
+      val goesTo   = Vec((0 until INTEGER_PORTS).map(q => Vec(SLOTS.map(i => wants(i) && port(i) === q)).asBits))
+    }
+  }
+
+  /** A renamed group, on its way to Dispatch. */
+  class RenamedGroup extends Area {
+    val valid      = Vec.fill(OooConfig.WIDTH)(RegInit(False))
+    val slots      = Vec.fill(OooConfig.WIDTH)(Reg(Decoded()))
+    val registers  = Vec.fill(OooConfig.WIDTH)(Reg(RenameResult(config)))
+    val checkpoint = Reg(UInt(checkpointBits bits))
+    val goesTo     = Vec.fill(INTEGER_PORTS)(Reg(Bits(OooConfig.WIDTH bits)))
+  }
+
+  // Whether Dispatch can move is known late in the cycle, too late to stop all the stages before it. So Rename
+  // goes on for one more group, and that one waits in `spare`.
+  val renamed, spare = new RenamedGroup
+  rename.moves := group.valid(0) && !recover.valid && renamer.io.canAccept && !spare.valid(0)
+
+  when(dispatchFire || !renamed.valid(0)) {
+    val fromSpare = spare.valid(0)
+    renamed.valid      := fromSpare ? spare.valid | Vec(group.valid.map(_ && rename.moves))
+    renamed.slots      := fromSpare ? spare.slots | group.slots
+    renamed.registers  := fromSpare ? spare.registers | renamer.io.result
+    renamed.checkpoint := fromSpare ? spare.checkpoint | renamer.io.checkpoint
+    renamed.goesTo     := fromSpare ? spare.goesTo | rename.steering.goesTo
+    spare.valid.foreach(_ := False)
+  } elsewhen (rename.moves) {
+    spare.valid := group.valid
+  }
+  when(!spare.valid(0)) {
+    spare.slots      := group.slots
+    spare.registers  := renamer.io.result
+    spare.checkpoint := renamer.io.checkpoint
+    spare.goesTo     := rename.steering.goesTo
+  }
+  when(recover.valid) { (renamed.valid ++ spare.valid).foreach(_ := False) }
+
+  // ------------------------------------------------------------------
+  // Dispatch: into the reorder buffer and the queues, again all or nothing
+  // ------------------------------------------------------------------
+  val dispatch = new Area {
+    private val group = renamed
+    def count(wants: Decoded => Bool): UInt = CountOne(SLOTS.map(i => group.valid(i) && wants(group.slots(i))))
+
+    val integerHasRoom = portQueues.zip(group.goesTo).map { case (q, chosen) => q.io.hasRoom || !chosen.orR }.andR
+
+    val fire = group.valid(0) && !recover.valid &&
+      rob.io.canAccept && loadStore.io.canAccept &&
+      integerHasRoom &&
+      longQueue.io.free >= count(_.toLong) &&
+      memoryQueue.io.free >= count(_.toMemory)
+
+    dispatchFire := fire
+
+    // ---- Shared by the whole group ----
+    rob.io.fire       := fire
+    loadStore.io.fire := fire
+
+    val perSlot = for (i <- SLOTS) yield new Area {
+      val valid       = group.valid(i)
+      val d           = group.slots(i)
+      val fetched     = d.fetched
+      val instruction = fetched.instruction
+      val control     = d.control
+      val renamed     = group.registers(i)
+      val tag         = rob.io.tags(i)
 
       readyTable.io.allocate(i).valid   := fire && valid && d.writesRd
       readyTable.io.allocate(i).payload := renamed.rd
 
       // The ready table does not know about results of older instructions in this same group.
       def isReady(source: UInt, port: Int, needed: Bool): Bool = {
-        val fromGroup = SLOTS.take(i).map(j => group.slots(j).writesRd && renamer.io.result(j).rd === source)
+        val fromGroup = SLOTS.take(i).map(j => group.slots(j).writesRd && group.registers(j).rd === source)
         readyTable.io.lookup(port) := source
         !needed || (readyTable.io.ready(port) && !fromGroup.foldLeft(False)(_ || _))
       }
@@ -228,13 +297,12 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
         port.payload.payload
       }
 
-      val integer = enqueue(integerQueue, d.toInteger)
-      when(d.isTransfer) { integerQueue.io.enqueue(i).allowedPorts := 1 << BRANCH_PORT }
+      val integer = IntegerOp(config)
       integer.pc           := fetched.pc
       integer.instruction  := instruction
       integer.guessedNext  := fetched.guessedNext
       integer.stackPointer := fetched.stackPointer
-      integer.checkpoint   := renamer.io.checkpoint
+      integer.checkpoint   := group.checkpoint
       integer.control      := control
       integer.rd           := renamed.rd
 
@@ -248,7 +316,9 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
       loadStore.io.allocate(i).tag     := tag
       loadStore.io.allocate(i).pc      := fetched.pc
 
-      val memory = enqueue(memoryQueue, d.toMemory)
+      enqueue(memoryQueue, d.toMemory)
+      memoryOps.io.write(i).valid := fire && valid && d.toMemory
+      val memory = memoryOps.io.write(i).payload
       memory.rd         := renamed.rd
       memory.isStore    := control.isStore
       memory.funct3     := instruction(14 downto 12)
@@ -278,6 +348,24 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
       entry.exceptionCode  := d.exceptionCode
       entry.exceptionValue := d.exceptionValue
     }
+
+    memoryOps.io.firstTag := rob.io.tags(0)
+
+    for ((queue, chosen) <- portQueues.zip(group.goesTo)) {
+      val entering = perSlot.map { slot =>
+        val from = queue.Entering()
+        from.waiting.tag := slot.tag
+        from.waiting.rd  := slot.renamed.rd
+        from.waiting.rs1 := slot.renamed.rs1
+        from.waiting.rs2 := slot.renamed.rs2
+        from.rs1Ready    := slot.rs1Ready
+        from.rs2Ready    := slot.rs2Ready
+        from.payload     := slot.integer
+        from
+      }
+      queue.io.enqueue.valid   := fire && chosen.orR
+      queue.io.enqueue.payload := MuxOH(chosen, entering)
+    }
   }
 
   // ------------------------------------------------------------------
@@ -289,12 +377,12 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
       val history  = UInt(BranchHistory.BITS bits)
     }
     val memory    = Mem(Saved(), checkpoints)
-    val transfers = Vec(SLOTS.map(i => group.valid(i) && group.slots(i).isTransfer)).asBits // at most one
+    val transfers = Vec(SLOTS.map(i => renamed.valid(i) && renamed.slots(i).isTransfer)).asBits // at most one
     val saved     = Saved()
-    saved.stackTop := MuxOH(transfers, group.slots.map(_.fetched.stackTop))
-    saved.history  := MuxOH(transfers, group.slots.map(_.fetched.history))
+    saved.stackTop := MuxOH(transfers, renamed.slots.map(_.fetched.stackTop))
+    saved.history  := MuxOH(transfers, renamed.slots.map(_.fetched.history))
     // Without a branch there may be no free checkpoint, and then the number is that of one in use.
-    memory.write(renamer.io.checkpoint, saved, enable = dispatch.fire && transfers.orR)
+    memory.write(renamed.checkpoint, saved, enable = dispatch.fire && transfers.orR)
   }
 
   // ------------------------------------------------------------------
@@ -309,26 +397,27 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     registers.io.index(port) := index
     registers.io.value(port)
   }
-  private def writeRegister(valid: Bool, register: UInt, value: Bits): Unit = {
+  private def writeRegister(valid: Bool, register: UInt, value: Bits): Flow[PhysicalWrite] = {
     val port = registers.io.writes(nextWritePort)
     nextWritePort += 1
     port.valid            := valid && register =/= 0
     port.payload.register := register
     port.payload.value    := value
+    port
   }
 
   /** One issue port: a queue's choice, a stage that reads registers, and a stage that executes.
     * A killed instruction disappears on its way into either stage.
     */
-  class Port[T <: Data](queue: IssueQueue[T], port: Int, payloadType: HardType[T]) extends Area {
+  class Port[T <: Data](payloadType: HardType[T], source: Port.Source[T]) extends Area {
     val moves  = Bool() // the instruction in `execute` leaves in this cycle
-    val issued = queue.io.issue(port)
+    val issued = source.issued
 
     val read = new Area {
       val valid    = RegInit(False)
       val tag      = Reg(Tag())
       val rs1, rs2 = Reg(Physical())
-      val op       = Reg(payloadType())
+      val op       = source.payloadLater.getOrElse(Reg(payloadType()))
       val rs1Value = readRegister(rs1)
       val rs2Value = readRegister(rs2)
     }
@@ -341,14 +430,15 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     }
     val executeFree = !execute.valid || moves
     val readFree    = !read.valid || executeFree
-    queue.io.portReady(port) := readFree
+    source.ready.foreach(_ := readFree)
+    source.tagLater.foreach(_ := read.tag)
 
     when(readFree) {
       read.valid := issued.valid
       read.tag   := issued.payload.tag
       read.rs1   := issued.payload.rs1
       read.rs2   := issued.payload.rs2
-      read.op    := issued.payload.payload
+      source.payloadNow.foreach(read.op := _)
     }
     when(executeFree) {
       execute.valid := read.valid
@@ -361,6 +451,38 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     when(recover.kills(executeFree ? read.tag | execute.tag)) { execute.valid := False }
   }
 
+  /** Where a port gets its instructions from. What they carry comes with them, or one cycle later. */
+  object Port {
+    case class Issued() extends Bundle {
+      val tag      = Tag()
+      val rs1, rs2 = Physical()
+    }
+    case class Source[T <: Data](issued: Flow[Issued], ready: Option[Bool], payloadNow: Option[T], payloadLater: Option[T],
+        tagLater: Option[UInt] = None)
+
+    def issuedBy(valid: Bool, tag: UInt, rs1: UInt, rs2: UInt): Flow[Issued] = {
+      val issued = Flow(Issued())
+      issued.valid       := valid
+      issued.payload.tag := tag
+      issued.payload.rs1 := rs1
+      issued.payload.rs2 := rs2
+      issued
+    }
+    def from[T <: Data](queue: IssueQueue[T], port: Int): Source[T] = {
+      val i = queue.io.issue(port)
+      Source(issuedBy(i.valid, i.payload.tag, i.payload.rs1, i.payload.rs2), Some(queue.io.portReady(port)), Some(i.payload.payload), None)
+    }
+    def from[T <: Data](queue: PortQueue[T]): Source[T] = {
+      val i = queue.io.issue
+      Source(issuedBy(i.valid, i.payload.tag, i.payload.rs1, i.payload.rs2), None, None, Some(queue.io.payload))
+    }
+    def from[T <: Data](queue: IssueQueue[_ <: Data], store: PayloadStore[T]): Source[T] = {
+      val i = queue.io.issue(0)
+      Source(issuedBy(i.valid, i.payload.tag, i.payload.rs1, i.payload.rs2), Some(queue.io.portReady(0)), None,
+        Some(store.io.readValue), Some(store.io.readTag))
+    }
+  }
+
   private def complete(port: Int, valid: Bool, tag: UInt): Flow[Completion] = {
     val completion = rob.io.complete(port)
     completion.valid                  := valid
@@ -371,31 +493,37 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     completion
   }
 
+  portQueues.tail.foreach(_.io.mayIssue := True) // for the first, see longPort
+
   // ---- Arithmetic ----
   val integerPorts = Seq.tabulate(INTEGER_PORTS) { p =>
-    new Port(integerQueue, p, IntegerOp(config)) {
+    new Port(IntegerOp(config), Port.from(portQueues(p))) {
       moves := True // nothing here ever has to wait
 
       // The result comes at a fixed time, so whoever needs it can be told as soon as this is issued.
       val wakeup = Flow(Physical())
       wakeup.valid   := issued.valid
-      wakeup.payload := issued.payload.payload.rd
+      wakeup.payload := portQueues(p).io.issue.payload.rd
 
+      // The operands are chosen before Execute, so that the ALU has the whole cycle. A register's value
+      // may come straight from another ALU, so it passes only one gate here.
+      val choose = new Area {
+        val control = read.op.control
+        val isJump  = control.isJal || control.isJalr // its result is its return address
+        val usesRs1 = !isJump && control.operandA === OperandA.RS1
+        val usesRs2 = !isJump && !control.useImm
+        val pc      = read.op.pc.asBits.andMask(isJump || control.operandA === OperandA.PC)
+        val other   = (isJump ? B(4, 32 bits) | control.immediate).andMask(!usesRs2)
+        val a       = RegNext(read.rs1Value.andMask(usesRs1) | pc)
+        val b       = RegNext(read.rs2Value.andMask(usesRs2) | other)
+      }
       val control = execute.op.control
       val isJump  = control.isJal || control.isJalr
       val alu     = new Alu
       alu.io.op := control.aluOp
-      alu.io.a  := control.operandA.mux(
-        OperandA.RS1  -> execute.rs1,
-        OperandA.PC   -> execute.op.pc.asBits,
-        OperandA.ZERO -> B(0, 32 bits)
-      )
-      alu.io.b  := control.useImm ? control.immediate | execute.rs2
-      when(isJump) { // the result of a jump is its return address
-        alu.io.a := execute.op.pc.asBits
-        alu.io.b := 4
-      }
-      writeRegister(execute.valid, execute.op.rd, alu.io.result)
+      alu.io.a  := choose.a
+      alu.io.b  := choose.b
+      val write = writeRegister(execute.valid, execute.op.rd, alu.io.result)
       val completion = complete(p, execute.valid, execute.tag)
     }
   }
@@ -452,7 +580,7 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
   }
 
   // ---- Multiplication and division ----
-  val longPort = new Port(longQueue, 0, LongOp(config)) {
+  val longPort = new Port(LongOp(config), Port.from(longQueue, 0)) {
     val input = longUnit.io.input
     input.valid          := execute.alive
     input.payload.tag    := execute.tag
@@ -463,12 +591,23 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     moves := input.ready
 
     val result = longUnit.io.result
-    writeRegister(result.valid, result.payload.rd, result.payload.value)
+    // A long result comes two cycles after its wakeup, like that of an arithmetic instruction after it is issued. So
+    // if the first port issues nothing in the cycle of that wakeup, its wakeup, now, and its write port, then, are free.
+    val shared = integerPorts(0)
+    val write  = shared.write
+    portQueues(0).io.mayIssue := !longUnit.io.wakeup.valid
+    when(longUnit.io.wakeup.valid) { shared.wakeup := longUnit.io.wakeup }
+    assert(!(result.valid && shared.execute.valid), "two results for one port")
+    when(result.valid) {
+      write.valid            := result.payload.rd =/= 0
+      write.payload.register := result.payload.rd
+      write.payload.value    := result.payload.value
+    }
     complete(INTEGER_PORTS, result.valid, result.payload.tag)
   }
 
   // ---- Loads and stores: calculate the address ----
-  val memoryPort = new Port(memoryQueue, 0, MemoryOp(config)) {
+  val memoryPort = new Port(MemoryOp(config), Port.from(memoryQueue, memoryOps)) {
     moves := True
 
     val address    = execute.rs1.asUInt + execute.op.offset.asUInt
@@ -503,8 +642,8 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
   io.dBus <> loadStore.io.dBus
 
   // ---- Tell everyone who waits ----
-  val wakeups = integerPorts.map(_.wakeup) ++ Seq(longUnit.io.wakeup, loadStore.io.wakeup)
-  for (listener <- Seq(readyTable.io.wakeup, integerQueue.io.wakeup, longQueue.io.wakeup, memoryQueue.io.wakeup);
+  val wakeups = integerPorts.map(_.wakeup) ++ Seq(loadStore.io.wakeup)
+  for (listener <- Seq(readyTable.io.wakeup, longQueue.io.wakeup, memoryQueue.io.wakeup) ++ portQueues.map(_.io.wakeup);
        (to, from) <- listener.zip(wakeups)) to << from
 
   // ------------------------------------------------------------------
@@ -521,8 +660,14 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
     loadStore.io.commitLoads  := rob.io.commitLoads
     loadStore.io.commitStores := rob.io.commitStores
 
-    rob.io.csrOperand := readRegister(rob.io.csrSource)
-    writeRegister(rob.io.csrResult.valid, rob.io.csrResult.payload.register, rob.io.csrResult.payload.value)
+    // Everything younger than a CSR instruction is thrown away right after it. So for its operand and its result
+    // it can take the ports of the multiplier: whoever loses them has done its work for nothing anyway.
+    when(rob.io.csrReads) { registers.io.index(LONG_READ) := rob.io.csrSource }
+    rob.io.csrOperand := registers.io.value(LONG_READ)
+    when(rob.io.csrResult.valid) {
+      longPort.write.valid   := rob.io.csrResult.payload.register =/= 0
+      longPort.write.payload := rob.io.csrResult.payload
+    }
 
     for (i <- SLOTS) {
       val from = rob.io.trace(i)
@@ -531,7 +676,7 @@ class OutOfOrderCpu(resetVector: BigInt, config: OooConfig)
       io.trace(i).instruction := from.instruction
       io.trace(i).writesRd    := from.writesRd
       io.trace(i).rd          := from.rd
-      io.trace(i).value       := readRegister(from.physical)
+      io.trace(i).value       := from.isCsr ? from.csrValue | readRegister(from.physical)
     }
 
     // Waiting instructions have many reasons at once here, so only the bus is told apart.

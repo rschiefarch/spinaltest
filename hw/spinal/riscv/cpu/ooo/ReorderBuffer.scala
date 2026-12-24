@@ -36,6 +36,8 @@ case class CommitTrace(c: OooConfig) extends Bundle {
   val writesRd    = Bool()
   val rd          = UInt(5 bits)
   val physical    = c.Physical()
+  val isCsr       = Bool()        // then the value is still on its way to `physical`, and it is this:
+  val csrValue    = Bits(32 bits)
 }
 
 /** Puts the instructions back in order.
@@ -81,6 +83,7 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
 
     val csrSource  = out(c.Physical())
     val csrOperand = in Bits (32 bits)
+    val csrReads   = out Bool () // csrSource is wanted now; everything younger is about to be thrown away
     val csrResult  = master Flow (PhysicalWrite(c))
 
     val flush   = out(Recover(c))
@@ -102,7 +105,7 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
 
   io.head      := head
   io.empty     := count === 0
-  io.canAccept := count <= c.robEntries - WIDTH
+  io.canAccept := Room.nextCycle(count, c.robEntries, WIDTH, CountOne(io.allocate.map(_.valid)), io.fire)
   for (s <- SLOTS) io.tags(s) := tail + s
 
   // ------------------------------------------------------------------
@@ -185,17 +188,57 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
   // ------------------------------------------------------------------
   private val flushing = RegInit(False) // this is flush.valid
 
-  private val oldestRows = Vec(banks.zipWithIndex.map { case (bank, b) =>
-    bank.readAsync(row(head + slotOf(b, head)))
-  })
+  // Looking up four instructions and deciding which ones finish is too much for one cycle. So the lookup is done one
+  // cycle ahead. How many will finish until then is only known late, so it is done for eight, and four of them are kept.
+  private case class Seen() extends Bundle {
+    val entry                             = RobEntry(c)
+    val present, done, refetch, exception = Bool()
+  }
+  private val finished = UInt(log2Up(WIDTH + 1) bits)
+  private val finishes = Vec.fill(WIDTH)(Bool()) // always the first few
+
+  private val lookAhead = new Area {
+    // Per memory, because neighbours are in different ones: the next instruction, and the one after that.
+    val lane  = head(slotBits - 1 downto 0)
+    val pairs = banks.zipWithIndex.map { case (bank, b) =>
+      val nth = slotOf(b, head)
+      Seq(0, 1).map { further =>
+        val place  = row(head) + (U(b, slotBits bits) < lane).asUInt + further
+        val tag    = head + nth + further * WIDTH
+        val result = Seen()
+        def ofThisBank(bits: Vec[Bool]): Bool = Vec(bits.zipWithIndex.collect { case (x, i) if i % WIDTH == b => x })(place)
+        result.entry     := bank.readAsync(place)
+        result.present   := count > nth +^ U(further * WIDTH, slotBits + 1 bits) && !io.recover.kills(tag)
+        result.done      := ofThisBank(completed)
+        result.refetch   := ofThisBank(violated)
+        result.exception := oldestException.valid && oldestException.tag === tag
+        result
+      }
+    }
+    val nextLane = lane + finished.resize(slotBits bits)
+
+    /** For slot s of the next cycle: the instruction if the one before it in the same memory did not finish, and if
+      * it did. Both are kept in registers and the choice comes after them. With the choice here, Yosys sees
+      * that never more than one is needed, and makes one slow lookup of the two.
+      */
+    def candidate(s: Int, further: Int): Seen = Vec(pairs.map(_(further)))(nextLane + s)
+    def isSecond(s: Int): Bool = Vec(pairs.indices.map(b => finishes(slotOf(b, head))))(nextLane + s)
+  }
 
   private class Slot(s: Int) extends Area {
+    val first, second = Reg(Seen())
+    first.present init False
+    second.present init False
+    first  := lookAhead.candidate(s, 0)
+    second := lookAhead.candidate(s, 1)
+    val seen = RegNext(lookAhead.isSecond(s), init = False) ? second | first
+
     val tag       = head + s
-    val entry     = oldestRows(tag(slotBits - 1 downto 0))
-    val present   = count > s
-    val done      = present && completed(position(tag))
-    val refetch   = present && violated(position(tag))
-    val exception = oldestException.valid && oldestException.tag === tag
+    val entry     = seen.entry
+    val present   = seen.present
+    val done      = present && seen.done
+    val refetch   = present && seen.refetch
+    val exception = seen.exception
     val serial    = entry.isCsr || entry.isMret // these finish alone
     val ordinary  = done && !refetch && !exception && !serial
   }
@@ -213,7 +256,7 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
   noticed.valid init False
 
   private val deviceGo      = RegInit(False)
-  private val mayAct        = oldest.present && !flushing && !io.recover.kills(head)
+  private val mayAct        = oldest.present && !flushing
   private val takeInterrupt = mayAct && noticed.valid && !deviceGo
 
   // ---- What becomes of the oldest instruction, if it is not an ordinary one? ----
@@ -221,26 +264,33 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
   private val traps      = mayFinish && oldest.done && oldest.exception
   private val fetchAgain = mayFinish && oldest.refetch
 
-  // A CSR instruction or MRET takes two cycles. In the first it waits until nothing older is unfinished, not
-  // even a store, and its operand is read. In the second it does its work.
+  // A CSR instruction or MRET takes three cycles. In the first it waits until nothing older is unfinished, not
+  // even a store. In the second its operand is read, and in the third it does its work.
   private val serialLogic = new Area {
+    val reads   = RegInit(False)
     val started = RegInit(False)
     val finish  = started && mayFinish
-    started := mayFinish && oldest.done && !oldest.exception && oldest.serial && io.storesDrained && !started
+    reads   := mayFinish && oldest.done && !oldest.exception && oldest.serial && io.storesDrained && !reads && !started
+    started := reads && mayFinish
 
     val operand   = RegNext(io.csrOperand)
     val finishCsr = finish && oldest.entry.isCsr
   }
   io.csrSource := oldest.entry.rs1Physical
+  io.csrReads  := serialLogic.reads
 
   // ---- Which ones finish? ----
-  private val finishes = Vec(SLOTS.map { s =>
+  finishes := Vec(SLOTS.map { s =>
     val upToHere      = slots.take(s + 1).map(_.ordinary).andR
     val groupHasEnded = slots.take(s).map(_.entry.refetchAfter).orR
-    val ordinary      = mayFinish && upToHere && !groupHasEnded && !io.recover.kills(slots(s).tag)
+    val ordinary      = mayFinish && upToHere && !groupHasEnded
     if (s == 0) ordinary || serialLogic.finish else ordinary
   })
-  private val finished = CountOne(finishes)
+  finished := CountOne(finishes)
+  // Nothing behind a wrong branch ever gets this far. The recovery comes one cycle after the branch has executed, and
+  // because of the look ahead, Commit sees that the branch is done only one cycle after that.
+  assert(!(mayAct && io.recover.valid && !io.recover.everything && io.recover.kills(head)), "the oldest instruction was killed")
+  for (s <- SLOTS) assert(!(finishes(s) && io.recover.kills(slots(s).tag)), "a killed instruction finished")
   head := head + finished
 
   for (s <- SLOTS) {
@@ -258,6 +308,8 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
     io.trace(s).writesRd    := entry.writesRd
     io.trace(s).rd          := entry.rd
     io.trace(s).physical    := entry.physical
+    io.trace(s).csrValue    := csr.io.readData
+    io.trace(s).isCsr       := entry.isCsr
   }
   io.commitLoads  := CountOne(SLOTS.map(s => finishes(s) && slots(s).entry.isLoad))
   io.commitStores := CountOne(SLOTS.map(s => finishes(s) && slots(s).entry.isStore))
@@ -284,9 +336,10 @@ class ReorderBuffer(c: OooConfig, completionPorts: Int) extends Component {
   csr.io.trap.value        := oldestException.exceptionValue
   when(takeInterrupt) { csr.io.trap.value := 0 }
 
-  io.csrResult.valid    := serialLogic.finishCsr && oldest.entry.writesRd
-  io.csrResult.register := oldest.entry.physical
-  io.csrResult.value    := csr.io.readData
+  // One cycle later, in the cycle of the flush. The next instructions are still far away then.
+  io.csrResult.valid    := RegNext(serialLogic.finishCsr && oldest.entry.writesRd, init = False)
+  io.csrResult.register := RegNext(oldest.entry.physical)
+  io.csrResult.value    := RegNext(csr.io.readData)
 
   // ---- Start again somewhere else ----
   private val flushLogic = new Area {
