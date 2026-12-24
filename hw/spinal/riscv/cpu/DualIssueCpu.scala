@@ -586,8 +586,8 @@ class DualIssueCpu(
       // Fetch went to the right place if it was right that this jumps, and where to. (An odd sum counts as wrong. That
       // costs a little time in a program that asks for it, which no compiler does.)
       val sameTarget   = SumEquals(base, control.immediate, execute.guessedTarget.asBits)
-      val wrongIfTaken = !guessed || !sameTarget || broken
-      val wrongIfNot   = guessed || broken
+      val wrongIfTaken = !guessed || !sameTarget
+      val wrongIfNot   = guessed // also in the middle of an instruction: what is left of a broken one does not jump
       // The condition is the last to be known, so everything else is worked out for both cases.
       val wrong        = condition ? ((isJump || control.isBranch) ? wrongIfTaken | wrongIfNot) | (isJump ? wrongIfTaken | wrongIfNot)
 

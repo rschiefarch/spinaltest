@@ -25,7 +25,7 @@ class ProgramVariant(seed: Int, extensions: Extensions) {
   def extra(asm: Assembler, any: => Int, floatBase: Int): Unit = {
     if (extensions.floatingPoint && floatBase >= 0)
       while (random.nextInt(100) < floatDensity) floatingPoint(asm, any, floatBase)
-    if (extensions.compressed && random.nextInt(20) == 0) overlapping(asm)
+    if (extensions.compressed && random.nextInt(8) == 0) overlapping(asm)
     if (extensions.bitManipulation && random.nextInt(8) == 0) bitManipulation(asm, any)
   }
 
@@ -99,7 +99,7 @@ class ProgramVariant(seed: Int, extensions: Extensions) {
     val (a, b) = (r, r)
     asm.half(6 << 7 | random.nextInt(2) << 12 | 0x63 | (a & 1) << 15) // BEQ or BNE a, b, to the middle of the next one
     asm.half(a >> 1 | b << 4)
-    random.nextInt(4) match {
+    random.nextInt(6) match {
       case 0 => // LUI, or its upper half: an ADDI
         asm.half(r << 7 | 0x37)
         asm.half(r << 7 | (1 + random.nextInt(31)) << 2 | 1)
@@ -111,7 +111,8 @@ class ProgramVariant(seed: Int, extensions: Extensions) {
         asm.half(r << 7 | 0x37)
         asm.half(0xc011 | random.nextInt(2) << 13 | (3 + random.nextInt(5)) << 7) // C.BEQZ or C.BNEZ +4
         asm.half(r << 7 | 1 << 2 | 1)
-      case 3 => // LUI, LUI, NOP; or a branch from the middle of the first to the middle of the second, NOP, NOP
+      case _ => // LUI, LUI, NOP; or a branch from the middle of the first to the middle of the second, NOP, NOP.
+        // Once that branch has been learned, Fetch leaves in the middle of the second LUI.
         val (c, d) = (14 + random.nextInt(2), 11)
         asm.half(r << 7 | 0x37)
         asm.half((c & 1) << 15 | Seq(0, 1, 4, 5, 6, 7)(random.nextInt(6)) << 12 | (8 >> 1) << 8 | 0x63)

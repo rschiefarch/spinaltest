@@ -15,7 +15,7 @@
 - 2026-12-23: In the seven-stage core a write to any CSR restarts the instructions behind it. That is simple
   and safe, costs four cycles, and such writes are rare.
 - 2026-12-23: The dual-issue core issues in order and has eight stages. With seven, choosing a pair held the
-  clock at about 56 MHz.
+  clock at about 56 MHz. (Since 2026-12-25 it has ten, see below.)
 - 2026-12-23: In a pair, only one instruction may use memory, the multiplier or the branch unit. A second
   memory port or multiplier would cost more than these programs would gain.
 - 2026-12-23: Division, CSR and system instructions never pair. They are rare, and it keeps traps simple.
@@ -79,3 +79,29 @@
   first port's register write port, and CSR instructions borrow the multiplier's ports.
 - 2026-12-24: Tried and dropped: telling the instructions that wait for a load one cycle later. It cost 6 to 8% of the work per cycle
   and did not raise the clock.
+- 2026-12-25: The dual-issue core is the final design, by the owner's choice, and is tuned for an ECP5 of speed grade 6. It has compressed
+  instructions (C), bit manipulation (Zba, Zbb) and single-precision floating point (F). The other three cores stay as they
+  are, to learn from. Left out on purpose: virtual memory, atomics, double precision, caches.
+- 2026-12-25: It reads RAM in Execute, over a port of its own, so a loaded word costs one cycle of waiting instead of two. Bytes and halfwords
+  still cost two. The clock did not suffer. The price: a store that has just happened must be mixed into what a load reads.
+- 2026-12-25: Compressed instructions cannot be left out of the dual-issue core, as its fetch unit is made for them. The other two
+  extensions can: `DualIssue(bitManipulation = false, floatingPoint = false)`.
+- 2026-12-25: Two stages were added for them: Align cuts the instructions out of the fetched blocks. A wrong guess costs six cycles.
+- 2026-12-25: The branch table remembers a branch by its last halfword. If a program overwrites its own code, or two branches
+  share an entry, Fetch can go on elsewhere in the middle of an instruction. Then that instruction is fetched again. This costs time only.
+- 2026-12-25: Of an illegal compressed instruction, `mtval` gives its 16 bits. Of one that expands to an instruction that is illegal
+  at that moment (floating point while it is switched off), it gives 0. The specification allows both.
+- 2026-12-25: Floating point starts switched off (`mstatus.FS` = 0), as on most chips. A program must switch it on.
+- 2026-12-25: Any instruction that writes a floating-point register or flag sets `mstatus.FS` to "dirty". So does one that only
+  could have raised a flag, or a store. The specification allows being too careful here.
+- 2026-12-25: "Tiny" is decided after rounding, as the specification demands. Results that are not a number are always `7fc00000`.
+- 2026-12-25: One circuit does addition, multiplication and the fused operations. So an addition takes as long as a fused multiply-add: an
+  instruction that needs the result waits six cycles. A new one can start every cycle.
+- 2026-12-25: Division and square root make one bit per cycle, both for integers and floating point. Faster ones cost much for rare instructions.
+- 2026-12-25: Only the first of two waiting instructions can use the floating-point registers. So it can pair with an integer
+  instruction after it, but not with one before it. Letting it be the second would put more work into the slowest stage.
+- 2026-12-25: The branch predictor keeps its 32 entries and 256 history entries. Twice as many of both save about 1% on
+  compiled C code and nothing on the benchmarks.
+- 2026-12-25: Tried and dropped, because the clock did not rise: letting the history predictor learn a cycle later; other Yosys and nextpnr options.
+- 2026-12-25: The content of the predictor's tables after power-up is random in simulation, and changes recursive Fibonacci by up to 10%, and most
+  other programs by less than 1%. `BenchmarkTest` always starts from the same content.

@@ -50,3 +50,88 @@ class CompressedTest extends AnyFunSuite {
     else Seq(word)
   }
 }
+
+/** With compressed instructions, an instruction can begin in the middle of a fetched word, and even in the middle of
+  * another instruction. The branch table knows neither, only where a branch ended the last time.
+  */
+class HalfwordBranchTest extends AnyFunSuite {
+  import riscv.software.{Assembler, Reg}
+  import riscv.soc.MemoryMap
+
+  private val PASSES = 100
+
+  /** Runs `body` a hundred times, with the number of passes left in a5. */
+  private def loop(body: Assembler => Unit): Seq[BigInt] = {
+    val asm = new Assembler
+    import asm._
+    li(Reg.s1, MemoryMap.GPIO)
+    li(Reg.a5, PASSES)
+    sw(Reg.zero, 0, Reg.s1)
+    body(asm)
+    sw(Reg.s1, 0, Reg.s1)
+    label("halt")
+    j("halt")
+    assemble()
+  }
+
+  for (core <- SocBench.cores if core.config.pipeline.extensions.compressed) {
+    test(s"$core: a branch is remembered wherever it begins") {
+      val cycles = for (shift <- 0 to 3) yield {
+        val program = loop { asm =>
+          import asm._
+          for (_ <- 0 until shift) half(0x0001) // C.NOP
+          label("again")
+          addi(Reg.a5, Reg.a5, -1)
+          add(Reg.a4, Reg.a4, Reg.a5)
+          bnez(Reg.a5, "again")
+          if (shift % 2 == 1) half(0x0001)
+        }
+        var count: CycleCount = null
+        core.run(s"loop$shift", program, maxCycles = 5000) { soc =>
+          var stores = 0
+          soc.onGpioWrite(_ => stores += 1)
+          soc.waitUntil(stores == 1)
+          count = soc.countCycles()
+          soc.waitUntil(stores == 2)
+        }
+        count.cycles
+      }
+      // Without a good guess, every pass would cost six more.
+      assert(cycles.forall(_ < 4 * PASSES), cycles.mkString(", "))
+    }
+
+    test(s"$core: a branch that ends in the middle of another instruction") {
+      val program = loop { asm =>
+        import asm._
+        li(Reg.a4, 5)
+        li(Reg.a1, 5)
+        label("again")
+        andi(Reg.a3, Reg.a5, 3)
+        beqz(Reg.a3, "whole")
+        j("middle")
+        half(0x0001)
+        label("whole")
+        half(Reg.a2 << 7 | 0x37)             // LUI a2; or from its middle...
+        label("middle")
+        half((8 >> 1) << 8 | 0x63)           // ...BEQ a4, a1, +8
+        half(Reg.a1 << 4 | Reg.a4 >> 1)      // and the second half of that is the first of LUI ra
+        half(0x0001)
+        half(0x0001)
+        add(Reg.a4, Reg.a4, Reg.zero)        // the branch goes here
+        addi(Reg.a5, Reg.a5, -1)
+        bnez(Reg.a5, "again")
+      }
+      val model = new ReferenceModel(program, SocBench.ramBytes)
+      core.run("middle", program, maxCycles = 10000) { soc =>
+        var retired = 0
+        soc.onRetire { actual =>
+          val expected = model.step()
+          assert(actual == expected, s"instruction $retired: the CPU did [$actual], expected [$expected]")
+          retired += 1
+        }
+        soc.waitUntil(soc.gpio == MemoryMap.GPIO)
+        assert(retired > 7 * PASSES)
+      }
+    }
+  }
+}
