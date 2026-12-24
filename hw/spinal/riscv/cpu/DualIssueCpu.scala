@@ -13,25 +13,58 @@ case class IssueFacts() extends Bundle {
   val usesFactors        = Bool() // multiplication, and what the bit unit does
   val isBranchOrJump     = Bool()
   val alwaysAlone        = Bool() // never part of a pair
-  val usesFrm            = Bool() // the rounding mode is in a CSR
+  val isCsr              = Bool() // or another system instruction
+  val isFloat            = Bool() // uses the floating-point registers
 }
 
 object IssueFacts {
-  def apply(instruction: Bits, control: Control, broken: Bool): IssueFacts = {
-    val isDivide = control.isMulDiv && instruction(14)
-    val facts    = new IssueFacts()
-    facts.readsRs1       := control.readsRs1
-    facts.readsRs2       := control.readsRs2
-    facts.writesRd       := control.writesRd && instruction(11 downto 7) =/= 0
-    facts.isMemory       := control.isLoad || control.isStore
-    facts.usesFactors    := (control.isMulDiv && !instruction(14)) || control.isBitOp
-    facts.late           := control.isLoad || control.isCsr || facts.usesFactors || control.isFloat
-    facts.veryLate       := (control.isLoad && instruction(13 downto 12) =/= 2) || (control.isMulDiv && !instruction(14)) ||
-      (control.isFloat && FloatControl.isConversionToInteger(instruction))
-    facts.usesFrm        := control.isFloat && FloatControl.usesFrm(instruction)
-    facts.isBranchOrJump := control.isBranch || control.isJal || control.isJalr
-    facts.alwaysAlone    := broken || control.illegal || control.isCsr || control.isEcall || control.isEbreak ||
-      control.isMret || isDivide
+  /** These are needed soon, so they look at as few bits as possible. They are right for every legal instruction. For
+    * others it does not matter: [[Decoder]] finds those a stage later, and nothing but a trap comes of them.
+    */
+  def apply(instruction: Bits, broken: Bool, extensions: Extensions): IssueFacts = {
+    val opcode = instruction(6 downto 2)
+    val funct3 = instruction(14 downto 12)
+    def is(values: Bits*): Bool = values.map(opcode === _).reduce(_ || _)
+
+    val isLoad      = is(B"00000")
+    val isStore     = is(B"01000")
+    val isBranch    = is(B"11000")
+    val isJal       = is(B"11011")
+    val isJalr      = is(B"11001")
+    val isUpper     = is(B"01101", B"00101") // LUI, AUIPC
+    val isImmediate = is(B"00100")
+    val isRegister  = is(B"01100")
+    val isSystem    = is(B"11100")
+    val isMulDiv    = isRegister && instruction(25) && !instruction(27)
+    val isDivide    = isMulDiv && funct3(2)
+    val isMultiply  = isMulDiv && !funct3(2)
+    val isBitOp     = if (!extensions.bitManipulation) False
+      else (isRegister && ((instruction(25) && instruction(27)) || (instruction(29) && !instruction(30)))) || // MIN, MAX, SHxADD
+        (isImmediate && funct3 === 1 && instruction(29) && !instruction(22)) ||                               // CLZ, CTZ, CPOP
+        (isImmediate && funct3 === 5 && instruction(27))                                                      // ORC.B, REV8
+
+    val float = new Area {
+      val exists   = extensions.floatingPoint
+      val isMemory = if (exists) is(B"00001", B"01001") else False
+      val computes = if (exists) is(B"10100") else False
+      val isAny    = if (exists) isMemory || computes || opcode(4 downto 2) === B"100" else False
+      val writesRd = computes && instruction(31) && !instruction(28)
+      val readsRs1 = isMemory || (computes && instruction(31) && instruction(28))
+    }
+
+    val facts = new IssueFacts()
+    facts.readsRs1       := isLoad || isStore || isBranch || isJalr || isImmediate || isRegister || (isSystem && !funct3(2)) || float.readsRs1
+    facts.readsRs2       := isStore || isBranch || isRegister
+    facts.writesRd       := instruction(11 downto 7) =/= 0 &&
+      (isLoad || isJal || isJalr || isUpper || isImmediate || isRegister || isSystem || float.writesRd)
+    facts.isMemory       := isLoad || isStore || float.isMemory
+    facts.usesFactors    := isMultiply || isBitOp
+    facts.late           := isLoad || isSystem || isMultiply || isBitOp || float.computes
+    facts.veryLate       := (isLoad && !funct3(1)) || isMultiply || (float.computes && !instruction(29)) // FCVT.W.S is the only one there
+    facts.isBranchOrJump := isBranch || isJal || isJalr
+    facts.alwaysAlone    := broken || isSystem || isDivide
+    facts.isCsr          := isSystem
+    facts.isFloat        := float.isAny
     facts
   }
 }
@@ -88,7 +121,6 @@ class DualIssueCpu(
 
   case class Decoded() extends Bundle {
     val fetched = AlignedInstruction()
-    val control = Control()
     val facts   = IssueFacts()
   }
 
@@ -167,6 +199,7 @@ class DualIssueCpu(
       val isBitOp          = Reg(Bool())
       val float            = floatingPoint generate Reg(FloatLane())
       val misalignedAccess = Reg(Bool())
+      val illegal          = Reg(Bool())
       val result           = Reg(Bits(32 bits)) // or the address of a load or store
       def rd: UInt         = instruction(11 downto 7).asUInt
     }
@@ -203,6 +236,7 @@ class DualIssueCpu(
     val exception         = Reg(Bool()) // other than a misaligned load or store
     val exceptionCode     = Reg(UInt(4 bits))
     val exceptionValue    = Reg(Bits(32 bits))
+    val illegalValue      = Reg(Bits(32 bits)) // for an illegal instruction in lane 0
 
     val interrupted     = Reg(Bool()) // applies to the group as a whole
     val interruptCode   = Reg(UInt(4 bits)) // kept, because the interrupt may be gone by the next cycle
@@ -310,7 +344,7 @@ class DualIssueCpu(
 
     // ---- Traps: before the whole group, or only before lane 1 ----
     // (There are no misaligned jumps: an instruction may start at any even address.)
-    val trapInLane0     = memory1.valid(0) && older.misalignedAccess
+    val trapInLane0     = memory1.valid(0) && (older.misalignedAccess || older.illegal)
     val trapInLane1     = memory1.exception || younger.misalignedAccess
     val trapBeforeGroup = memory1.interrupted || trapInLane0
     val trap            = trapBeforeGroup || (trapInLane1 && !cancelLane1)
@@ -389,6 +423,10 @@ class DualIssueCpu(
         csr.io.trap.code  := lane.isLoad ? U(Cause.LOAD_MISALIGNED, 4 bits) | U(Cause.STORE_MISALIGNED, 4 bits)
         csr.io.trap.value := lane.result
       }
+    }
+    when(older.illegal && memory1.valid(0)) {
+      csr.io.trap.code  := Cause.ILLEGAL
+      csr.io.trap.value := memory1.illegalValue
     }
     when(memory1.interrupted) {
       csr.io.trap.code  := memory1.interruptCode
@@ -559,8 +597,8 @@ class DualIssueCpu(
     val illegal        = younger.in.illegal || illegalCsr
     val exceptionCode  = U(Cause.ILLEGAL, 4 bits)
     // A compressed instruction is not what it was any more, unless it had no meaning. Then the specification allows 0.
-    val exceptionValue = CombInit(younger.in.instruction)
-    when(younger.in.compressed && younger.in.instruction(1 downto 0) === 3) { exceptionValue := 0 }
+    def asFetched(issued: Issued): Bits = (issued.compressed && issued.instruction(1 downto 0) === 3) ? B(0, 32 bits) | issued.instruction
+    val exceptionValue = asFetched(younger.in)
     when(control.isEcall) { exceptionCode := Cause.ECALL_M; exceptionValue := 0 }
     when(control.isEbreak) { exceptionCode := Cause.BREAKPOINT; exceptionValue := younger.in.pc.asBits }
 
@@ -591,6 +629,7 @@ class DualIssueCpu(
         to.isStore          := from.control.isStore
         to.isMultiply       := from.in.isMultiply
         to.isBitOp          := from.control.isBitOp
+        to.illegal          := from.in.illegal
         to.misalignedAccess := from.in.isMemory && from.misaligned && !from.in.illegal
         to.result           := from.alu.io.result
       }
@@ -631,6 +670,7 @@ class DualIssueCpu(
       memory1.exception      := illegal || control.isEcall || control.isEbreak
       memory1.exceptionCode  := exceptionCode
       memory1.exceptionValue := exceptionValue
+      memory1.illegalValue   := asFetched(older.in)
       memory1.interrupted    := memory1Logic.csr.io.interrupt.valid
       memory1.interruptCode  := memory1Logic.csr.io.interrupt.payload
 
@@ -643,7 +683,7 @@ class DualIssueCpu(
       val command = floatUnit.io.start
       command.valid        := here.reduce(_ || _) && !divideWait && !redirected
       command.payload      := execute.float
-      floatUnit.io.integer := (lanes(0).control.isFloat && older.valid) ? older.a | younger.a
+      floatUnit.io.integer := older.valid ? older.a | younger.a // it is never the second of a pair
       when(!memory1Logic.stall) {
         for (l <- LANES) {
           val to = memory1.lanes(l).float
@@ -670,10 +710,10 @@ class DualIssueCpu(
   // Issue: check both waiting instructions, and decide whether they can go together.
   // ------------------------------------------------------------------
   val issueLogic = new Area {
-    /** The one instruction that may use the floating-point unit: the first of the two that wants to. */
+    /** Only the first of the two waiting instructions can use the floating-point registers. */
     val float = floatingPoint generate new Area {
-      val chosen      = waiting.slots(0).control.isFloat ? waiting.slots(0) | waiting.slots(1)
-      val instruction = chosen.fetched.instruction
+      val facts       = waiting.slots(0).facts
+      val instruction = waiting.slots(0).fetched.instruction
       val control     = FloatControl(instruction)
       val rd          = instruction(11 downto 7).asUInt
 
@@ -691,8 +731,11 @@ class DualIssueCpu(
       // If two results for one register were on their way, they could arrive in the wrong order.
       val divides  = floatUnit.io.divides || (LANES.map(l => execute.valid(l) && execute.lanes(l).control.isFloat).reduce(_ || _) &&
         (execute.float.control.isDivide || execute.float.control.isSqrt))
-      val mustWait = index.zip(reads).map { case (i, r) => r && isPending(i) }.reduce(_ || _) ||
-        (control.writesFloat && isPending(rd)) || ((control.isDivide || control.isSqrt) && divides)
+      val inPipeline = LANES.map(l => execute.valid(l) && execute.lanes(l).control.isFloat || memory1.valid(l) && memory1.lanes(l).isFloat).reduce(_ || _)
+      val mustWait   = (facts.isFloat && (index.zip(reads).map { case (i, r) => r && isPending(i) }.reduce(_ || _) ||
+        (control.writesFloat && isPending(rd)) || ((control.isDivide || control.isSqrt) && divides))) ||
+        // A CSR instruction may ask for the flags. So it waits for all that could still raise some.
+        (facts.isCsr && (inPipeline || floatUnit.io.busy))
 
       when(!executeLogic.stall) {
         execute.float.control  := control
@@ -702,16 +745,11 @@ class DualIssueCpu(
         execute.float.b        := floatRegisters.io.value(1)
         execute.float.c        := floatRegisters.io.value(2)
       }
-
-      // A CSR instruction may ask for the flags. So it waits for all that could still raise some.
-      val inPipeline = LANES.map(l => execute.valid(l) && execute.lanes(l).control.isFloat || memory1.valid(l) && memory1.lanes(l).isFloat).reduce(_ || _)
-      val flagsWait  = waiting.slots(0).control.isCsr && (inPipeline || floatUnit.io.busy)
     }
 
     class Candidate(position: Int) extends Area {
       val valid   = waiting.valid(position)
       val head    = waiting.slots(position).fetched
-      val control = waiting.slots(position).control
       val facts   = waiting.slots(position).facts
 
       class Source(readPort: Int, val index: UInt) extends Area {
@@ -740,16 +778,20 @@ class DualIssueCpu(
         registers.io.index(readPort) := index
         val value = registers.io.value(readPort)
       }
+      // All that Decode did not need to know.
+      val decoder = new Decoder(extensions.bitManipulation, floatingPoint)
+      decoder.io.instruction := head.instruction
+      val control = decoder.io.control
+
       val rs1 = new Source(2 * position, head.instruction(19 downto 15).asUInt)
       val rs2 = new Source(2 * position + 1, head.instruction(24 downto 20).asUInt)
 
       val dataWait = (facts.readsRs1 && rs1.mustWait) || (facts.readsRs2 && rs2.mustWait) ||
-        (if (floatingPoint) control.isFloat && float.mustWait else False)
+        (if (floatingPoint && position == 0) float.mustWait else False)
 
       // A program can switch floating point off, and choose a rounding mode that does not exist.
-      val illegal     = control.illegal || (if (floatingPoint)
-        (control.isFloat && memory1Logic.csr.io.float.isOff) || (facts.usesFrm && memory1Logic.csr.io.float.rounding.asUInt >= 5) else False)
-      val alwaysAlone = facts.alwaysAlone || illegal
+      val illegal = control.illegal || (if (floatingPoint) control.isFloat && (memory1Logic.csr.io.float.isOff ||
+        (FloatControl.usesFrm(head.instruction) && memory1Logic.csr.io.float.rounding.asUInt >= 5)) else False)
 
       val issued = Issued()
       issued.pc          := head.pc
@@ -795,7 +837,7 @@ class DualIssueCpu(
     val pairing = new Area {
       val sameUnit  = (first.facts.isMemory && second.facts.isMemory) ||
         (first.facts.usesFactors && second.facts.usesFactors) ||
-        (first.facts.isBranchOrJump && second.facts.isBranchOrJump) || (first.control.isFloat && second.control.isFloat)
+        (first.facts.isBranchOrJump && second.facts.isBranchOrJump)
       // Fetch may guess that an ordinary instruction jumps. The branch unit notices, but it can
       // check only one of the two.
       val strayGuess = first.facts.isBranchOrJump ? second.head.guessedTaken | first.head.guessedTaken
@@ -804,14 +846,14 @@ class DualIssueCpu(
           (second.facts.readsRs2 && second.rs2.index === first.issued.rd) ||
           (second.facts.writesRd && second.issued.rd === first.issued.rd)
       )
-      val allowed    = second.valid && !second.dataWait && !first.alwaysAlone && !second.alwaysAlone &&
+      val allowed    = second.valid && !second.dataWait && !first.facts.alwaysAlone && !second.facts.alwaysAlone && !second.facts.isFloat &&
         !sameUnit && !dependent && !strayGuess
     }
 
     // At most one of a pair has a guess to look up.
     val guess = (first.head.guessedTaken || !pairing.allowed) ? first.head.guess | second.head.guess
 
-    val ready = first.valid && !first.dataWait && !(if (floatingPoint) float.flagsWait else False)
+    val ready = first.valid && !first.dataWait
     val go    = ready && !executeLogic.stall
     val goes  = Vec(go, go && pairing.allowed) // which of the two leave in this cycle
 
@@ -820,7 +862,7 @@ class DualIssueCpu(
       execute.valid(1)      := ready
       execute.lanes(0)      := first.issued
       execute.lanes(1)      := pairing.allowed ? second.issued | first.issued
-      execute.divides       := ready && first.issued.isDivide // never one of a pair
+      execute.divides       := ready && first.issued.isDivide && !first.illegal // never one of a pair
       execute.afterDataWait := first.valid && !ready
     }
     when(memory1Logic.redirect.valid) {
@@ -845,12 +887,9 @@ class DualIssueCpu(
 
   val decodeLogic = new Area {
     val decoded = Vec(fetchUnit.io.heads.map { head =>
-      val decoder = new Decoder(extensions.bitManipulation, floatingPoint)
-      decoder.io.instruction := head.instruction
       val result = Decoded()
       result.fetched := head.payload
-      result.control := decoder.io.control
-      result.facts   := IssueFacts(head.instruction, decoder.io.control, head.broken)
+      result.facts   := IssueFacts(head.instruction, head.broken, extensions)
       result
     })
     val available = Vec(fetchUnit.io.heads.map(_.valid))
