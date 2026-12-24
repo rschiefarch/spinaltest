@@ -73,7 +73,7 @@ class ReturnStack(depth: Int) extends Component {
   *
   * @param indexLow the lowest pc bit that tells entries apart
   */
-class BranchTable(entries: Int, indexLow: Int = 2) extends Component {
+class BranchTable(entries: Int, indexLow: Int = 2, tellsHit: Boolean = false) extends Component {
   require(isPow2(entries) && entries >= 2, "the number of entries must be a power of two")
 
   val io = new Bundle {
@@ -82,6 +82,7 @@ class BranchTable(entries: Int, indexLow: Int = 2) extends Component {
     val target   = out UInt (32 bits)
     val isCall   = out Bool ()
     val isReturn = out Bool ()
+    val hit      = if (tellsHit) out Bool () else null // this branch is known, whichever way it goes
     val outcome  = slave Flow (BranchOutcome())
   }
 
@@ -104,6 +105,7 @@ class BranchTable(entries: Int, indexLow: Int = 2) extends Component {
     val entry = table.readAsync(indexOf(io.pc))
     val hit   = used(indexOf(io.pc)) && entry.tag === tagOf(io.pc)
     io.taken    := hit && entry.counter.msb
+    if (tellsHit) io.hit := hit
     io.target   := entry.target
     io.isCall   := entry.isCall
     io.isReturn := entry.isReturn

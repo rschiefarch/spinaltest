@@ -1,6 +1,7 @@
 package riscv.soc
 
 import riscv.cpu._
+import riscv.cpu.ooo._
 import spinal.core._
 import spinal.lib._
 import spinal.lib.bus.misc.SizeMapping
@@ -18,6 +19,9 @@ sealed trait Pipeline
 case object FiveStage  extends Pipeline // the easiest to follow
 case object SevenStage extends Pipeline // a faster clock
 case object DualIssue  extends Pipeline // eight stages, up to two instructions per cycle
+
+/** Up to four instructions per cycle, in any order that gives the right result. */
+case class OutOfOrder(core: OooConfig = OooConfig()) extends Pipeline
 
 case class SocConfig(
     clocksPerBit: Int = 104, // 12 MHz / 115200 baud
@@ -41,6 +45,9 @@ class Soc(config: SocConfig) extends Component {
     case FiveStage  => new Cpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
     case SevenStage => new SevenStageCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
     case DualIssue  => new DualIssueCpu(MemoryMap.RAM, config.predictorEntries, config.returnStackDepth)
+    case OutOfOrder(core) =>
+      // Only RAM may be read early. Everything else, even an address where there is nothing, is read in order.
+      new OutOfOrderCpu(MemoryMap.RAM, core.copy(isPlainMemory = _ < config.ramBytes))
   }
   val ram   = new OnChipRam(config.ramBytes, config.program, cpu.fetchWords)
   val uart  = new Uart(config.clocksPerBit)

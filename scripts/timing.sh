@@ -6,6 +6,7 @@
 #   sbt "runMain riscv.GenerateTimingVariants" && scripts/timing.sh
 #
 # To build only some versions, name them: scripts/timing.sh seven-stage
+# For a larger ECP5: DEVICE=85k scripts/timing.sh small-out-of-order
 # Needs yosys and nextpnr-ecp5. Logs, with the slowest paths, stay in build/timing.
 set -euo pipefail
 cd "$(dirname "$0")/../build/timing"
@@ -18,7 +19,7 @@ synthesise() {
 }
 
 place() {
-  nextpnr-ecp5 --25k --package CABGA381 --speed 6 --json "$1/soc.json" --lpf-allow-unconstrained \
+  nextpnr-ecp5 "--${DEVICE:-25k}" --package CABGA381 --speed 6 --json "$1/soc.json" --lpf-allow-unconstrained \
     --freq 100 --timing-allow-fail --seed "$2" --report "$1/report$2.json" >"$1/nextpnr$2.log" 2>&1
 }
 
@@ -30,11 +31,11 @@ jobs=(); for v in "$@"; do for s in $seeds; do place "${v%/}" "$s" & jobs+=($!);
 
 python3 - "$@" <<'PY'
 import glob, json, statistics, sys
-print(f"{'version':<14}{'median MHz':>11}{'  each run':<26}{'LUTs':>7}{'FFs':>7}{'BRAM':>6}{'DSP':>5}")
+print(f"{'version':<18}{'median MHz':>11}{'  each run':<26}{'LUTs':>7}{'FFs':>7}{'BRAM':>6}{'DSP':>5}")
 for folder in (a.rstrip('/') for a in sys.argv[1:]):
     reports = [json.load(open(f)) for f in sorted(glob.glob(f"{folder}/report*.json"))]
     speeds = [max(clock["achieved"] for clock in r["fmax"].values()) for r in reports]
     used = {k: v["used"] for k, v in reports[0]["utilization"].items()}
-    print(f"{folder:<14}{statistics.median(speeds):>11.1f}  {', '.join(f'{s:.1f}' for s in speeds):<24}"
+    print(f"{folder:<18}{statistics.median(speeds):>11.1f}  {', '.join(f'{s:.1f}' for s in speeds):<24}"
           f"{used.get('TRELLIS_COMB', 0):>7}{used.get('TRELLIS_FF', 0):>7}{used.get('DP16KD', 0):>6}{used.get('MULT18X18D', 0):>5}")
 PY

@@ -15,8 +15,8 @@ case class RetireTrace() extends Bundle {
 /** What happened in this cycle, for measuring performance. In a cycle where nothing
   * completes and no wait is flagged, the pipeline was refilling after a flush.
   */
-case class CoreEvents() extends Bundle {
-  val completed    = UInt(2 bits) // number of instructions
+case class CoreEvents(completedBits: Int = 2) extends Bundle {
+  val completed    = UInt(completedBits bits) // number of instructions
   val busWait      = Bool()
   val mulDivWait   = Bool()
   val dataWait     = Bool() // an instruction waited for an earlier one's result
@@ -33,7 +33,7 @@ class CoreIo(fetchWords: Int, retireWidth: Int) extends Bundle {
   // Only the tests use these two. In a real chip nothing reads them, so SpinalHDL
   // removes them and the logic behind them.
   val trace  = Vec.fill(retireWidth)(master Flow (RetireTrace()))
-  val events = out(CoreEvents())
+  val events = out(CoreEvents(completedBits = log2Up(retireWidth + 1) max 2))
 }
 
 /** What every version of the processor looks like from outside.
@@ -43,4 +43,9 @@ class CoreIo(fetchWords: Int, retireWidth: Int) extends Bundle {
   */
 abstract class Core(val fetchWords: Int, val retireWidth: Int) extends Component {
   val io = new CoreIo(fetchWords, retireWidth)
+
+  /** True if loads from RAM may reach the bus early, or for instructions that never finish, and
+    * stores only after their instruction has finished. The tests must know what to expect.
+    */
+  def memoryRunsAhead: Boolean = false
 }

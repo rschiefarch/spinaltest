@@ -51,8 +51,11 @@ case class Trap() extends Bundle {
   val value     = Bits(32 bits)
 }
 
-/** Machine-mode control and status registers: traps, interrupt enables, counters. */
-class CsrFile extends Component {
+/** Machine-mode control and status registers: traps, interrupt enables, counters.
+  *
+  * @param retiredBits enough bits for the most instructions that can finish in one cycle
+  */
+class CsrFile(retiredBits: Int = 2) extends Component {
   val io = new Bundle {
     val address   = in UInt (12 bits)
     val readData  = out Bits (32 bits)
@@ -67,7 +70,7 @@ class CsrFile extends Component {
     val externalInterrupt = in Bool ()
     val interrupt         = master Flow (UInt(4 bits)) // pending and enabled, with its cause
 
-    val retired = in UInt (2 bits) // number of instructions finished in this cycle
+    val retired = in UInt (retiredBits bits) // number of instructions finished in this cycle
   }
 
   private val interruptsOn         = RegInit(False) // mstatus.MIE
@@ -91,7 +94,17 @@ class CsrFile extends Component {
 
   private val timerPending    = io.timerInterrupt && timerEnable
   private val externalPending = io.externalInterrupt && externalEnable
-  io.interrupt.valid   := interruptsOn && (timerPending || externalPending)
+  private val waiting         = interruptsOn && (timerPending || externalPending)
+
+  // An interrupt that is waiting when a handler returns is taken at once: the specification asks for that. One
+  // that comes later has to let one instruction finish first. Otherwise a fast timer could restart a
+  // division for ever, and the program would never get past it.
+  private val hasReturned  = RegNext(io.mret) init False
+  private val letOneFinish = RegInit(False)
+  when(io.retired =/= 0 || io.trap.valid) { letOneFinish := False }
+  when(hasReturned) { letOneFinish := !waiting }
+
+  io.interrupt.valid   := waiting && !letOneFinish
   io.interrupt.payload := externalPending ? U(Cause.EXTERNAL_INTERRUPT, 4 bits) | U(Cause.TIMER_INTERRUPT, 4 bits)
 
   // ---- Reads ----

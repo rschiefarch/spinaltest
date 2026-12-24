@@ -23,7 +23,7 @@ class BenchmarkTest extends AnyFunSuite {
     println(f"${"benchmark"}%-30s ${"core"}%-22s ${"cycles"}%7s ${"IPC"}%5s | ${"flushed"}%7s ${"data"}%6s " +
       f"${"mul/div"}%7s ${"bus"}%4s | ${"branches"}%8s ${"wrong"}%6s")
 
-    val results = (for (benchmark <- Benchmarks.all; core <- cores) yield {
+    val results = (for (benchmark <- Benchmarks.all ++ Benchmarks.parallel ++ Benchmarks.branchy; core <- cores) yield {
       val c     = measure(core, benchmark)
       val wrong = 100.0 * c.mispredicted / c.branches
       println(f"${benchmark.name}%-30s ${core.name}%-22s ${c.cycles}%7d ${c.perCycle}%5.2f | ${c.flushed}%7d " +
@@ -32,11 +32,12 @@ class BenchmarkTest extends AnyFunSuite {
     }).toMap
 
     /** Geometric mean over the benchmarks, of cycles compared with the simplest core. */
-    def speedup(core: SocBench): Double = {
-      val ratios = Benchmarks.all.map(b => results((b, cores.head)).cycles.toDouble / results((b, core)).cycles)
+    def speedup(core: SocBench, benchmarks: Seq[Benchmark] = Benchmarks.all): Double = {
+      val ratios = benchmarks.map(b => results((b, cores.head)).cycles.toDouble / results((b, core)).cycles)
       math.pow(ratios.product, 1.0 / ratios.size)
     }
-    for (core <- cores) println(f"speed-up at the same clock, ${core.name}: ${speedup(core)}%.2f")
+    for (core <- cores) println(f"speed-up at the same clock, ${core.name}: ${speedup(core)}%.2f, " +
+      f"on parallel work ${speedup(core, Benchmarks.parallel)}%.2f, on branchy work ${speedup(core, Benchmarks.branchy)}%.2f")
 
     assert(speedup(SocBench.fiveStage) > 1.2)
     def mistakes(core: SocBench) = results((Benchmarks.fibonacci, core)).mispredicted
